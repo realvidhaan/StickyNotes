@@ -42,8 +42,16 @@ final class NotePanel: NSPanel {
         minSize = Note.minSize
     }
 
+    /// A non-floating note is meant to behave like a desktop widget: always behind every
+    /// ordinary app window, never just "whatever was last active." `.normal` doesn't do
+    /// that — it only tracks activation order, so the note pops in front of Obsidian, Claude,
+    /// etc. the moment it's clicked. Pinning it just above the desktop-icon layer (the same
+    /// trick `QuoteWidgets` uses) makes "behind everything" a property of the level itself,
+    /// not of who was activated last.
     func apply(level floating: Bool) {
-        level = floating ? .floating : .normal
+        level = floating
+            ? .floating
+            : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
     }
 
     func apply(allSpaces: Bool) {
