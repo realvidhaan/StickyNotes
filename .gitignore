@@ -1,0 +1,25 @@
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# The project file itself IS checked in — it uses synchronized root groups, so new
+# source files are picked up automatically and it never needs regenerating.
+# Only per-user state is ignored.
+StickyNotes.xcodeproj/project.xcworkspace/xcuserdata/
+StickyNotes.xcodeproj/xcuserdata/
+
+# macOS
+.DS_Store
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
