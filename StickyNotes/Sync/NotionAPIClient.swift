@@ -9,17 +9,29 @@ import os
 /// receives a priority.
 struct NotionSchema: Codable, Equatable {
     var titleProperty: String
+    /// A checkbox column, if the database has one.
     var doneProperty: String?
+    /// A `status` column, used when there's no checkbox — this is how Notion's own task
+    /// templates model completion, so supporting it is what lets the app sync into them.
+    var statusProperty: String?
+    /// Option names within that status column, taken from its Complete / To-do groups.
+    var statusDoneOption: String?
+    var statusOpenOption: String?
     var categoryProperty: String?
     var priorityProperty: String?
     var dueProperty: String?
     var sourceNoteProperty: String?
 
     var summary: String {
+        let done = doneProperty.map { "Done → \($0)" }
+            ?? statusProperty.map { property in
+                let states = [statusOpenOption, statusDoneOption].compactMap { $0 }.joined(separator: " / ")
+                return "Done → \(property)\(states.isEmpty ? "" : " (\(states))")"
+            }
         let found = [
             "Title → \(titleProperty)",
-            doneProperty.map { "Done → \($0)" },
-            categoryProperty.map { "Category → \($0)" },
+            done,
+            categoryProperty.map { "Category → \($0)" } ?? "Category → not mapped",
             dueProperty.map { "Due → \($0)" },
             priorityProperty.map { "Priority → \($0)" },
             sourceNoteProperty.map { "Source Note → \($0)" },
@@ -173,6 +185,11 @@ enum NotionAPIClient {
         ]
         if let done = schema.doneProperty {
             properties[done] = ["checkbox": todo.checked]
+        } else if let status = schema.statusProperty,
+                  let option = todo.checked ? schema.statusDoneOption : schema.statusOpenOption {
+            // Ticking a box in the note moves the task between the status column's own
+            // Complete and To-do groups, so it lands where Notion's board view expects it.
+            properties[status] = ["status": ["name": option]]
         }
         if let category = schema.categoryProperty {
             properties[category] = ["select": ["name": selectName(todo.category)]]
@@ -210,35 +227,89 @@ enum NotionAPIClient {
     // MARK: - Schema discovery
 
     private static func schema(from properties: [String: Any]) throws -> NotionSchema {
-        /// Names of every column of a given Notion type.
         func names(ofType type: String) -> [String] {
             properties.compactMap { name, value in
                 (value as? [String: Any])?["type"] as? String == type ? name : nil
             }.sorted()
         }
-        /// Prefer the name this app would have created, then fall back to any column of the
-        /// right type — so a hand-built database works without matching our naming.
-        func pick(_ preferred: String, ofType type: String, excluding taken: Set<String> = []) -> String? {
-            let candidates = names(ofType: type).filter { !taken.contains($0) }
-            return candidates.first { $0.caseInsensitiveCompare(preferred) == .orderedSame }
-                ?? candidates.first
+
+        /// Matches a column by name against a list of names that actually mean the thing.
+        ///
+        /// Deliberately not "any column of the right type". Notion's own task template has
+        /// two selects — Priority and Effort level — and a loose match happily filed every
+        /// category into Effort level. Writing real data into a column that merely happens
+        /// to have the right *type* is worse than not mapping it at all.
+        ///
+        /// `soleFallback` allows an unnamed match only when the database has exactly one
+        /// column of that type *in total*. Counting what's left after another field claimed
+        /// its match is what caused the Effort level bug: two selects are ambiguous, and
+        /// stay ambiguous after one of them is taken.
+        func pick(
+            _ aliases: [String], ofType type: String,
+            excluding taken: Set<String> = [], soleFallback: Bool = true
+        ) -> String? {
+            let all = names(ofType: type)
+            let candidates = all.filter { !taken.contains($0) }
+            if let named = candidates.first(where: { candidate in
+                aliases.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
+            }) { return named }
+            guard soleFallback, all.count == 1 else { return nil }
+            return candidates.first
         }
 
         guard let title = names(ofType: "title").first else {
             throw NotionError.missingTitleProperty
         }
 
-        // Category and Priority are both selects, so the second must not re-pick the first.
-        let priority = pick("Priority", ofType: "select")
-        let category = pick("Category", ofType: "select", excluding: Set([priority].compactMap { $0 }))
+        // Both are selects, so whichever is claimed first must not be claimed again — and
+        // neither may fall back to "the one that's left", which is how a category ended up
+        // in Effort level. A select has to be named for what it is.
+        let priority = pick(["Priority", "Urgency"], ofType: "select", soleFallback: false)
+        let category = pick(["Category", "Categories", "Tag", "Tags", "List", "Project"],
+                            ofType: "select",
+                            excluding: Set([priority].compactMap { $0 }),
+                            soleFallback: false)
+
+        // Completion is a checkbox in our own database and a `status` column in Notion's
+        // task templates; support both rather than only the shape we happen to create.
+        let checkbox = pick(["Done", "Complete", "Completed"], ofType: "checkbox")
+        var statusProperty: String?
+        var statusDone: String?
+        var statusOpen: String?
+        if checkbox == nil, let status = pick(["Status"], ofType: "status"),
+           let config = (properties[status] as? [String: Any])?["status"] as? [String: Any] {
+            let options = (config["options"] as? [[String: Any]]) ?? []
+            let groups = (config["groups"] as? [[String: Any]]) ?? []
+            func firstOption(inGroupNamed wanted: [String]) -> String? {
+                guard let group = groups.first(where: { group in
+                    let name = (group["name"] as? String) ?? ""
+                    return wanted.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+                }) else { return nil }
+                let ids = Set((group["option_ids"] as? [String]) ?? [])
+                return options.first { ids.contains(($0["id"] as? String) ?? "") }?["name"] as? String
+            }
+            let done = firstOption(inGroupNamed: ["Complete", "Done"])
+            let open = firstOption(inGroupNamed: ["To-do", "Todo", "Not started"])
+            // Both directions or neither. With only one resolved, un-ticking would write
+            // nothing and leave a task stuck in Complete forever — worse than never having
+            // mapped the column.
+            if let done, let open {
+                statusProperty = status
+                statusDone = done
+                statusOpen = open
+            }
+        }
 
         return NotionSchema(
             titleProperty: title,
-            doneProperty: pick("Done", ofType: "checkbox"),
+            doneProperty: checkbox,
+            statusProperty: statusProperty,
+            statusDoneOption: statusDone,
+            statusOpenOption: statusOpen,
             categoryProperty: category,
             priorityProperty: priority,
-            dueProperty: pick("Due", ofType: "date"),
-            sourceNoteProperty: pick("Source Note", ofType: "rich_text"))
+            dueProperty: pick(["Due", "Due date", "Date", "Deadline"], ofType: "date"),
+            sourceNoteProperty: pick(["Source Note", "Description", "Notes"], ofType: "rich_text"))
     }
 
     // MARK: - Transport
