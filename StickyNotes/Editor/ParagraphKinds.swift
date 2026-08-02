@@ -10,6 +10,14 @@ extension NSAttributedString.Key {
     /// `NSNumber(Bool)` — the user picked this text colour explicitly, so changing the
     /// paper colour must not overwrite it.
     static let stickyInkOverride = NSAttributedString.Key("stickyInkOverride")
+    /// `NSString` UUID — a checklist item's durable identity.
+    ///
+    /// Assigned when a paragraph first becomes `.todo` and removed when it stops being one.
+    /// This is what lets an edited item update the Notion row it already owns instead of
+    /// creating a fresh duplicate on every keystroke. Stored as a `String` for the same
+    /// reason `stickyKind` is: it archives under secure coding without adding a class to
+    /// `NoteStore.allowedTextClasses`.
+    static let stickyTodoID = NSAttributedString.Key("stickyTodoID")
 }
 
 /// What a paragraph *is*. Deliberately small: four kinds cover a sticky note.
@@ -84,6 +92,11 @@ extension NSAttributedString {
     func isChecked(at index: Int) -> Bool {
         guard index >= 0, index < length else { return false }
         return (attribute(.stickyChecked, at: index, effectiveRange: nil) as? NSNumber)?.boolValue ?? false
+    }
+
+    func todoID(at index: Int) -> String? {
+        guard index >= 0, index < length else { return nil }
+        return attribute(.stickyTodoID, at: index, effectiveRange: nil) as? String
     }
 
     /// Paragraph ranges overlapping `range`, including the paragraph the caret sits in

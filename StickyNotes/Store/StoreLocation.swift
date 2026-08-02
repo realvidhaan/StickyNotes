@@ -16,6 +16,12 @@ enum StoreLocation {
     static var notesDirectory: URL { root.appending(path: "notes", directoryHint: .isDirectory) }
     static var trashDirectory: URL { root.appending(path: "trash", directoryHint: .isDirectory) }
 
+    /// Which checklist items have been pushed to Notion, and where they landed. One file
+    /// for the whole app rather than one per note — it describes the sync, not the notes.
+    static var notionSyncStateURL: URL {
+        root.appending(path: "notion-sync-state.json", directoryHint: .notDirectory)
+    }
+
     /// Metadata (position, colours, timestamps).
     static func metadataURL(_ id: UUID, inTrash: Bool = false) -> URL {
         (inTrash ? trashDirectory : notesDirectory)

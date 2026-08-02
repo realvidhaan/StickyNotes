@@ -17,6 +17,8 @@ struct NoteMenu: NSViewRepresentable {
     var onFloatingChange: (Bool) -> Void
     var allSpaces: Bool
     var onAllSpacesChange: (Bool) -> Void
+    var excludedFromSync: Bool
+    var onExcludedFromSyncChange: (Bool) -> Void
     var onDelete: () -> Void
 
     func makeNSView(context: Context) -> DotsButton {
@@ -163,6 +165,24 @@ struct NoteMenu: NSViewRepresentable {
             spaces.state = owner.allSpaces ? .on : .off
             menu.addItem(spaces)
 
+            // Only worth showing once there's a Notion to sync with.
+            if NotionConfig.isConfigured {
+                menu.addItem(.separator())
+
+                let exclude = NSMenuItem(title: "Exclude from Notion Sync",
+                                         action: #selector(toggleExcluded), keyEquivalent: "")
+                exclude.target = self
+                exclude.state = owner.excludedFromSync ? .on : .off
+                exclude.toolTip = "Keep this note's checklist items out of Notion entirely."
+                menu.addItem(exclude)
+
+                let open = NSMenuItem(title: "Open in Notion",
+                                      action: #selector(openInNotion), keyEquivalent: "")
+                open.target = self
+                open.isEnabled = NotionConfig.databaseURL != nil
+                menu.addItem(open)
+            }
+
             menu.addItem(.separator())
             let delete = NSMenuItem(title: "Delete Note",
                                     action: #selector(deleteNote), keyEquivalent: "")
@@ -227,6 +247,15 @@ struct NoteMenu: NSViewRepresentable {
         @objc private func toggleFloating() { owner.onFloatingChange(!owner.isFloating) }
 
         @objc private func toggleAllSpaces() { owner.onAllSpacesChange(!owner.allSpaces) }
+
+        @objc private func toggleExcluded() {
+            owner.onExcludedFromSyncChange(!owner.excludedFromSync)
+        }
+
+        @objc private func openInNotion() {
+            guard let url = NotionConfig.databaseURL else { return }
+            NSWorkspace.shared.open(url)
+        }
 
         @objc private func deleteNote() {
             owner.onDelete()

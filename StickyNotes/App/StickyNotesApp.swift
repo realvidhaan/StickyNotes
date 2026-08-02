@@ -44,6 +44,24 @@ struct StickyNotesApp: App {
                 }
             }
 
+            // Only appears when something is actually due — an always-empty menu item is
+            // just noise on the days you're on top of things.
+            if let controller = delegate.controller {
+                let due = controller.dueTodos()
+                if !due.isEmpty {
+                    Divider()
+                    Menu("Due & Overdue (\(due.count))") {
+                        ForEach(due) { item in
+                            Button {
+                                controller.reveal(item.noteID)
+                            } label: {
+                                Text("\(item.isOverdue ? "⚠︎ " : "")\(item.title)  ·  \(Self.dueLabel(item.due))")
+                            }
+                        }
+                    }
+                }
+            }
+
             Divider()
 
             Button("Show All Notes") { delegate.controller?.showAll() }
@@ -51,27 +69,56 @@ struct StickyNotesApp: App {
 
             Divider()
 
+            SettingsLink { Text("Notion Sync…") }
+
             Button("Quit Sticky Notes") {
                 delegate.store?.flushAll()
+                delegate.notionSync?.flushPending()
                 NSApp.terminate(nil)
             }
             .keyboardShortcut("q")
         }
         .menuBarExtraStyle(.menu)
+
+        // An `LSUIElement` app has no app menu, so there is no ⌘, to hang settings off —
+        // a Settings scene reached by `SettingsLink` is the only route in.
+        Settings {
+            NotionSettingsView()
+        }
+    }
+
+    private static func dueLabel(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = Calendar.current.isDateInToday(date) ? "'today'" : "d MMM"
+        return formatter.string(from: date)
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    /// The Settings scene is built by SwiftUI outside the delegate's reach, and it needs
+    /// the live coordinator to drive "Sync Now".
+    private(set) static weak var shared: AppDelegate?
+
     private(set) var store: NoteStore?
     private(set) var controller: NoteWindowManager?
+    private(set) var notionSync: NotionSyncCoordinator?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppDelegate.shared = self
+
         let store = NoteStore()
         store.loadAll()
         let controller = NoteWindowManager(store: store)
         self.store = store
         self.controller = controller
+
+        let notionSync = NotionSyncCoordinator(store: store)
+        store.syncHook = notionSync
+        self.notionSync = notionSync
+        // Reconciles anything a quit cut short mid-debounce. Diff-based, so a desktop
+        // that's already in sync costs exactly zero API calls.
+        notionSync.syncEverything()
 
         store.sweepTrash()
 
@@ -106,6 +153,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let doc = NSMutableAttributedString()
         func line(_ text: String, _ kind: ParagraphKind, checked: Bool = false) {
             var attributes = kind.attributes(ink: ink)
+            // Built by hand rather than through `setKind`, so the id has to be minted here
+            // too — otherwise the welcome note's items could never sync.
+            if kind == .todo { attributes[.stickyTodoID] = UUID().uuidString }
             if checked {
                 attributes[.stickyChecked] = NSNumber(value: true)
                 attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
@@ -123,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         store?.flushAll()
+        notionSync?.flushPending()
     }
 
     /// An accessory app has no Dock icon to click, so there is nothing to "reopen".

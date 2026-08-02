@@ -45,6 +45,8 @@ struct StickyTextViewRep: NSViewRepresentable {
 
         if let initialText, initialText.length > 0 {
             textView.textStorage?.setAttributedString(initialText)
+            textView.normalizeTodoIDs()
+            textView.refreshTokenRendering()
         }
 
         let scroll = NSScrollView()
@@ -69,6 +71,8 @@ struct StickyTextViewRep: NSViewRepresentable {
         if textView.paper != appearance {
             textView.paper = appearance
             textView.reapplyInk()
+            // Token colours are derived from the paper, so they have to be re-derived too.
+            textView.refreshTokenRendering()
         }
     }
 
@@ -109,7 +113,12 @@ struct StickyTextViewRep: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? StickyTextView,
                   let storage = textView.textStorage else { return }
+            // Before the snapshot goes to the store, so what gets saved (and synced) already
+            // has an id on every checklist line — including pasted ones.
+            textView.normalizeTodoIDs()
             textView.recomputeMarkers()
+            textView.refreshTokenRendering()
+            textView.scheduleTodoReorder()
             textView.needsDisplay = true
             // Do NOT hide here: applying bold mutates text, which lands right back in this
             // method — hiding would dismiss the toolbar the moment you used it. Typing over
