@@ -151,13 +151,17 @@ enum NotionAPIClient {
                            body: ["properties": properties(for: todo, schema: schema)])
     }
 
-    /// Notion has no hard delete over the API — archiving is the remove operation.
+    /// Notion has no hard delete over the API — moving a page to the trash is the remove
+    /// operation.
+    ///
+    /// `in_trash` is the field as of the pinned `2026-03-11`, which dropped `archived`
+    /// outright. The fallback is only there to keep this working if the pin is ever moved
+    /// back to an older version, and costs nothing on the path that's actually taken.
     static func archivePage(_ pageID: String, token: String) async throws {
         do {
-            _ = try await send("PATCH", "pages/\(pageID)", token: token, body: ["archived": true])
-        } catch NotionError.http(let status, _) where status == 400 {
-            // Newer API versions renamed the flag; fall back rather than orphan the row.
             _ = try await send("PATCH", "pages/\(pageID)", token: token, body: ["in_trash": true])
+        } catch NotionError.http(let status, _) where status == 400 {
+            _ = try await send("PATCH", "pages/\(pageID)", token: token, body: ["archived": true])
         }
     }
 
