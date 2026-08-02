@@ -42,6 +42,9 @@ final class StickyTextView: NSTextView {
 
     var reorderTask: Task<Void, Never>?
     private var isNormalizingTodoIDs = false
+    private var focusObservers: [NSObjectProtocol] = []
+
+    deinit { focusObservers.forEach(NotificationCenter.default.removeObserver) }
 
     // MARK: - Marker geometry
 
@@ -395,10 +398,19 @@ final class StickyTextView: NSTextView {
         // and deletable. Everywhere else they've said what they had to say — including the
         // caret's own line once the editor loses focus, or a note you merely clicked
         // through would keep showing them from across the desktop.
-        let hasFocus = window?.firstResponder === self
-        let editing = hasFocus
+        // Being the window's first responder isn't enough: that stays true after the window
+        // resigns key, so a note left focused would keep showing its markers while you work
+        // somewhere else entirely.
+        let hasFocus = window?.isKeyWindow == true && window?.firstResponder === self
+        let caret = selectedRange().location
+        let onEmptyTrailingLine = caret >= storage.length
+            && ns.character(at: storage.length - 1) == 10
+        let editing = (hasFocus && !onEmptyTrailingLine)
             ? ns.paragraphRange(
-                for: NSRange(location: min(selectedRange().location, storage.length - 1), length: 0))
+                for: NSRange(location: min(caret, storage.length - 1), length: 0))
+            // The caret sits on the empty paragraph after a trailing newline, which has no
+            // characters of its own — clamping would probe the line above and light its
+            // markers back up, so nothing is active instead.
             : NSRange(location: NSNotFound, length: 0)
 
         for paragraph in storage.paragraphRanges(
@@ -438,16 +450,42 @@ final class StickyTextView: NSTextView {
         }
     }
 
-    // Focus decides whether the caret's line shows its markers, so both transitions have to
-    // re-derive the rendering.
+    // Focus decides whether the caret's line shows its markers, so every way of gaining or
+    // losing it has to re-derive the rendering — including the window merely stopping being
+    // key, which no responder callback reports.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        focusObservers.forEach(NotificationCenter.default.removeObserver)
+        focusObservers = []
+        guard let window else { return }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            let token = NotificationCenter.default.addObserver(
+                forName: name, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshTokenRendering() }
+            }
+            focusObservers.append(token)
+        }
+        refreshTokenRendering()
+    }
+
     override func becomeFirstResponder() -> Bool {
-        defer { refreshTokenRendering() }
-        return super.becomeFirstResponder()
+        let accepted = super.becomeFirstResponder()
+        scheduleTokenRenderingRefresh()
+        return accepted
     }
 
     override func resignFirstResponder() -> Bool {
-        defer { refreshTokenRendering() }
-        return super.resignFirstResponder()
+        let resigned = super.resignFirstResponder()
+        scheduleTokenRenderingRefresh()
+        return resigned
+    }
+
+    /// Deferred by one turn of the run loop: these are called *during*
+    /// `makeFirstResponder(_:)`, so reading the responder here would see the state on the
+    /// way in rather than the one that ends up sticking.
+    private func scheduleTokenRenderingRefresh() {
+        DispatchQueue.main.async { [weak self] in self?.refreshTokenRendering() }
     }
 
     private func tint(_ color: NSColor, local: NSRange, in paragraph: NSRange) {
