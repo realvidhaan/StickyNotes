@@ -232,13 +232,25 @@ enum TodoSyntax {
 
     // MARK: - Helpers
 
+    /// Removes the token ranges by *keeping* everything they don't cover.
+    ///
+    /// Deleting them one at a time looks simpler and is wrong: the tokens can overlap. A
+    /// category runs to its colon, so `@a^fri x: y` has the date sitting inside the
+    /// category, and deleting the inner one first leaves the outer range pointing past the
+    /// end of a now-shorter string — an out-of-bounds crash on a line someone could
+    /// plausibly type. Working with a set of kept indices has no such ordering to get wrong.
     private static func strip(_ ranges: [NSRange], from ns: NSString) -> String {
-        let result = NSMutableString(string: ns as String)
-        // Back to front, so earlier ranges keep their offsets.
-        for range in ranges.sorted(by: { $0.location > $1.location }) {
-            result.replaceCharacters(in: range, with: "")
+        var kept = IndexSet(integersIn: 0..<ns.length)
+        for range in ranges where range.length > 0 {
+            guard range.location >= 0, NSMaxRange(range) <= ns.length else { continue }
+            kept.subtract(IndexSet(integersIn: range.location..<NSMaxRange(range)))
         }
-        return (result as String)
+
+        var result = ""
+        for run in kept.rangeView {
+            result += ns.substring(with: NSRange(location: run.lowerBound, length: run.count))
+        }
+        return result
             .replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
