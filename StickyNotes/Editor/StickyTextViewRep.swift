@@ -132,6 +132,9 @@ struct StickyTextViewRep: NSViewRepresentable {
         /// floating formatting bar.
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView = notification.object as? StickyTextView else { return }
+            // Priority markers show only on the line being edited, so moving the caret is
+            // itself a reason to re-derive what's visible.
+            textView.refreshTokenRendering()
             textView.needsDisplay = true
             syncToolbar(textView)
         }

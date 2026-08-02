@@ -141,6 +141,10 @@ sync layer strips them out of the title it sends:
 | `^fri` | A due date — also `^today`, `^tomorrow`, `^8/9`, `^2026-08-09` |
 | `!` `!!` `!!!` | Low, medium, high priority |
 
+The priority marks disappear once you leave the line — the checkbox carries the colour
+instead — and come back the moment you put the caret in that line again, so they stay
+editable without cluttering a note you're only reading.
+
 Tags render as a chip, a due date gets a calendar mark and turns red once it's late, and
 priority colours the checkbox. Setting a priority or ticking a box re-sorts the list —
 open items first, most urgent at the top — with the moved lines animating into place

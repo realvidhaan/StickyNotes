@@ -391,11 +391,23 @@ final class StickyTextView: NSTextView {
         guard storage.length > 0, hiddenRunRange == nil else { return }
 
         let ns = storage.string as NSString
+        // The paragraph the caret is in keeps its markers visible, so they stay findable
+        // and deletable. Everywhere else they've said what they had to say — including the
+        // caret's own line once the editor loses focus, or a note you merely clicked
+        // through would keep showing them from across the desktop.
+        let hasFocus = window?.firstResponder === self
+        let editing = hasFocus
+            ? ns.paragraphRange(
+                for: NSRange(location: min(selectedRange().location, storage.length - 1), length: 0))
+            : NSRange(location: NSNotFound, length: 0)
+
         for paragraph in storage.paragraphRanges(
             intersecting: NSRange(location: 0, length: storage.length)
         ) {
             guard storage.kind(at: paragraph.location) == .todo, paragraph.length > 0 else { continue }
-            let line = TodoSyntax.parse(ns.substring(with: paragraph).trimmingCharacters(in: .newlines))
+            let text = ns.substring(with: paragraph).trimmingCharacters(in: .newlines)
+            let line = TodoSyntax.parse(text)
+            let isEditing = NSEqualRanges(paragraph, editing)
 
             if let range = line.categoryRange {
                 tint(TodoChrome.tag(on: paper).text, local: range, in: paragraph)
@@ -408,9 +420,34 @@ final class StickyTextView: NSTextView {
                      in: paragraph)
             }
             if let range = line.priorityRange, let priority = line.priority {
-                tint(TodoChrome.priority(priority, on: paper), local: range, in: paragraph)
+                if isEditing {
+                    tint(TodoChrome.priority(priority, on: paper), local: range, in: paragraph)
+                } else {
+                    // Once you've left the line the bangs are just noise — the checkbox is
+                    // already carrying the colour. Swallow the space in front of them too,
+                    // so the line doesn't end in a gap where they used to be.
+                    var hidden = range
+                    if hidden.location > 0,
+                       (text as NSString).character(at: hidden.location - 1) == unichar(UInt8(ascii: " ")) {
+                        hidden.location -= 1
+                        hidden.length += 1
+                    }
+                    tint(.clear, local: hidden, in: paragraph)
+                }
             }
         }
+    }
+
+    // Focus decides whether the caret's line shows its markers, so both transitions have to
+    // re-derive the rendering.
+    override func becomeFirstResponder() -> Bool {
+        defer { refreshTokenRendering() }
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        defer { refreshTokenRendering() }
+        return super.resignFirstResponder()
     }
 
     private func tint(_ color: NSColor, local: NSRange, in paragraph: NSRange) {
