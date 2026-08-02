@@ -16,6 +16,13 @@ final class NotionSyncCoordinator: NoteSyncHook {
     private let store: NoteStore
     private var state: NotionSyncState
     private var pending: [UUID: Task<Void, Never>] = [:]
+    /// Notes with a `push` currently between `await`s, and notes that changed while one was
+    /// running. Cancelling the debounce task doesn't stop a push that already started, so
+    /// without this two pushes for the same note interleave at their suspension points:
+    /// one archives a row the other is still holding a stale entry for, then writes that
+    /// entry back — leaving the state pointing at a page that no longer exists.
+    private var inFlight: Set<UUID> = []
+    private var rerun: Set<UUID> = []
 
     /// Surfaced in Settings so a silent failure has somewhere to be seen.
     private(set) var lastError: String?
@@ -79,7 +86,24 @@ final class NotionSyncCoordinator: NoteSyncHook {
 
     // MARK: - The diff
 
+    /// Serialises pushes per note. A push arriving while one is running doesn't run
+    /// concurrently — it asks the in-flight one to go round again when it finishes, so the
+    /// newest text still gets pushed exactly once.
     private func push(noteID: UUID) async {
+        guard !inFlight.contains(noteID) else {
+            rerun.insert(noteID)
+            return
+        }
+        inFlight.insert(noteID)
+        defer { inFlight.remove(noteID) }
+
+        repeat {
+            rerun.remove(noteID)
+            await pushOnce(noteID: noteID)
+        } while rerun.contains(noteID)
+    }
+
+    private func pushOnce(noteID: UUID) async {
         guard NotionConfig.isActive,
               let token = NotionConfig.token,
               let dataSourceID = NotionConfig.dataSourceID,
@@ -125,15 +149,19 @@ final class NotionSyncCoordinator: NoteSyncHook {
                     entry.pageID, todo: todo, schema: schema, token: token)
                 state.entries[todo.id] = NotionSyncState.Entry(pageID: entry.pageID, todo: todo)
                 succeeded()
-            } catch NotionError.http(let status, _) where status == 404 {
-                // The row was deleted in Notion. Forget it and let the next pass recreate
-                // it, rather than retrying a dead page forever.
+            } catch let error as NotionError where error.meansPageIsGone {
+                // The row was deleted or trashed in Notion — by the user, or by a sync that
+                // went wrong. Forget it so the next pass recreates it, rather than retrying
+                // a dead page forever and leaving the item permanently missing.
                 state.entries[todo.id] = nil
-                log.info("page for todo \(todo.id, privacy: .public) is gone; will recreate")
+                log.info("page for todo \(todo.id, privacy: .public) is gone; recreating")
+                // Fall through to the create below, so the item comes back on this pass
+                // rather than only after the next edit.
             } catch {
                 failed(error)
+                return true
             }
-            return true
+            if state.entries[todo.id] != nil { return true }
         }
 
         do {

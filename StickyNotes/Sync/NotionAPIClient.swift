@@ -48,6 +48,15 @@ enum NotionError: LocalizedError {
     case noDataSource
     case missingTitleProperty
 
+    /// The page this referred to no longer exists as an editable row — deleted, or sitting
+    /// in Notion's trash. Either way the mapping to it is dead and should be forgotten.
+    var meansPageIsGone: Bool {
+        guard case .http(let status, let message) = self else { return false }
+        if status == 404 { return true }
+        // Notion answers an edit to a trashed page with 400 and says so in the message.
+        return status == 400 && message.localizedCaseInsensitiveContains("archived")
+    }
+
     var errorDescription: String? {
         switch self {
         case .notConfigured:

@@ -419,36 +419,63 @@ final class StickyTextView: NSTextView {
         textLayoutManager?.setRenderingAttributes([.foregroundColor: color], for: range)
     }
 
-    /// Makes sure every checklist paragraph carries exactly one id of its own.
+    /// Makes sure every checklist paragraph carries exactly one id, uniformly, and that no
+    /// two paragraphs share one.
     ///
     /// The explicit paths (`setKind`, `insertNewline`) mint ids themselves, but they can't
-    /// cover everything: pasting a copied checklist would otherwise clone its ids, and two
-    /// paragraphs sharing one id means two items fighting over a single Notion row. Runs
-    /// before the text is handed to the store, and never through `didChangeText`, so it
-    /// adds no undo step and can't re-enter.
+    /// cover everything. Two cases matter, and both used to silently change a line's
+    /// identity — which makes sync archive the row that line owned and create a new one:
+    ///
+    /// - Typing at the very start of a line inherits the *previous* paragraph's typing
+    ///   attributes, so the first character — the one `todoID(at:)` reads — starts
+    ///   reporting the wrong id while the rest of the line still holds the right one.
+    /// - Pasting a copied checklist clones ids outright.
+    ///
+    /// So identity is decided by which id covers the most of the paragraph, not by whatever
+    /// happens to sit at character zero, and the winning id is then stamped across the whole
+    /// paragraph so the ambiguity doesn't survive. Runs before the text reaches the store,
+    /// and never through `didChangeText`, so it adds no undo step and can't re-enter.
     @discardableResult
     func normalizeTodoIDs() -> Bool {
         guard !isNormalizingTodoIDs, let storage = textStorage, storage.length > 0 else { return false }
 
-        var seen = Set<String>()
-        var fixes: [NSRange] = []
+        var claimed = Set<String>()
+        var fixes: [(range: NSRange, id: String)] = []
+
         for paragraph in storage.paragraphRanges(
             intersecting: NSRange(location: 0, length: storage.length)
         ) {
             guard storage.kind(at: paragraph.location) == .todo else { continue }
-            if let existing = storage.todoID(at: paragraph.location), seen.insert(existing).inserted {
-                continue
+
+            // How much of this paragraph each id actually covers.
+            var coverage: [String: Int] = [:]
+            storage.enumerateAttribute(.stickyTodoID, in: paragraph, options: []) { value, sub, _ in
+                if let id = value as? String { coverage[id, default: 0] += sub.length }
             }
-            fixes.append(paragraph)
+
+            // The best id still unclaimed by an earlier paragraph; a tie breaks
+            // deterministically so this can't oscillate between runs.
+            let winner = coverage
+                .filter { !claimed.contains($0.key) }
+                .max { ($0.value, $1.key) < ($1.value, $0.key) }?.key
+
+            if let winner {
+                claimed.insert(winner)
+                // Already uniform across the whole paragraph — nothing to write.
+                if coverage.count == 1, coverage[winner] == paragraph.length { continue }
+                fixes.append((paragraph, winner))
+            } else {
+                var fresh = UUID().uuidString
+                while !claimed.insert(fresh).inserted { fresh = UUID().uuidString }
+                fixes.append((paragraph, fresh))
+            }
         }
         guard !fixes.isEmpty else { return false }
 
         isNormalizingTodoIDs = true
         storage.beginEditing()
-        for paragraph in fixes {
-            var fresh = UUID().uuidString
-            while !seen.insert(fresh).inserted { fresh = UUID().uuidString }
-            storage.addAttribute(.stickyTodoID, value: fresh, range: paragraph)
+        for fix in fixes {
+            storage.addAttribute(.stickyTodoID, value: fix.id, range: fix.range)
         }
         storage.endEditing()
         isNormalizingTodoIDs = false
