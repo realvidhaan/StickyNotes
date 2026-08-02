@@ -42,6 +42,9 @@ final class StickyTextView: NSTextView {
 
     var reorderTask: Task<Void, Never>?
     private var isNormalizingTodoIDs = false
+    private var focusObservers: [NSObjectProtocol] = []
+
+    deinit { focusObservers.forEach(NotificationCenter.default.removeObserver) }
 
     // MARK: - Marker geometry
 
@@ -391,11 +394,32 @@ final class StickyTextView: NSTextView {
         guard storage.length > 0, hiddenRunRange == nil else { return }
 
         let ns = storage.string as NSString
+        // The paragraph the caret is in keeps its markers visible, so they stay findable
+        // and deletable. Everywhere else they've said what they had to say — including the
+        // caret's own line once the editor loses focus, or a note you merely clicked
+        // through would keep showing them from across the desktop.
+        // Being the window's first responder isn't enough: that stays true after the window
+        // resigns key, so a note left focused would keep showing its markers while you work
+        // somewhere else entirely.
+        let hasFocus = window?.isKeyWindow == true && window?.firstResponder === self
+        let caret = selectedRange().location
+        let onEmptyTrailingLine = caret >= storage.length
+            && ns.character(at: storage.length - 1) == 10
+        let editing = (hasFocus && !onEmptyTrailingLine)
+            ? ns.paragraphRange(
+                for: NSRange(location: min(caret, storage.length - 1), length: 0))
+            // The caret sits on the empty paragraph after a trailing newline, which has no
+            // characters of its own — clamping would probe the line above and light its
+            // markers back up, so nothing is active instead.
+            : NSRange(location: NSNotFound, length: 0)
+
         for paragraph in storage.paragraphRanges(
             intersecting: NSRange(location: 0, length: storage.length)
         ) {
             guard storage.kind(at: paragraph.location) == .todo, paragraph.length > 0 else { continue }
-            let line = TodoSyntax.parse(ns.substring(with: paragraph).trimmingCharacters(in: .newlines))
+            let text = ns.substring(with: paragraph).trimmingCharacters(in: .newlines)
+            let line = TodoSyntax.parse(text)
+            let isEditing = NSEqualRanges(paragraph, editing)
 
             if let range = line.categoryRange {
                 tint(TodoChrome.tag(on: paper).text, local: range, in: paragraph)
@@ -408,9 +432,60 @@ final class StickyTextView: NSTextView {
                      in: paragraph)
             }
             if let range = line.priorityRange, let priority = line.priority {
-                tint(TodoChrome.priority(priority, on: paper), local: range, in: paragraph)
+                if isEditing {
+                    tint(TodoChrome.priority(priority, on: paper), local: range, in: paragraph)
+                } else {
+                    // Once you've left the line the bangs are just noise — the checkbox is
+                    // already carrying the colour. Swallow the space in front of them too,
+                    // so the line doesn't end in a gap where they used to be.
+                    var hidden = range
+                    if hidden.location > 0,
+                       (text as NSString).character(at: hidden.location - 1) == unichar(UInt8(ascii: " ")) {
+                        hidden.location -= 1
+                        hidden.length += 1
+                    }
+                    tint(.clear, local: hidden, in: paragraph)
+                }
             }
         }
+    }
+
+    // Focus decides whether the caret's line shows its markers, so every way of gaining or
+    // losing it has to re-derive the rendering — including the window merely stopping being
+    // key, which no responder callback reports.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        focusObservers.forEach(NotificationCenter.default.removeObserver)
+        focusObservers = []
+        guard let window else { return }
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            let token = NotificationCenter.default.addObserver(
+                forName: name, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshTokenRendering() }
+            }
+            focusObservers.append(token)
+        }
+        refreshTokenRendering()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        scheduleTokenRenderingRefresh()
+        return accepted
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        scheduleTokenRenderingRefresh()
+        return resigned
+    }
+
+    /// Deferred by one turn of the run loop: these are called *during*
+    /// `makeFirstResponder(_:)`, so reading the responder here would see the state on the
+    /// way in rather than the one that ends up sticking.
+    private func scheduleTokenRenderingRefresh() {
+        DispatchQueue.main.async { [weak self] in self?.refreshTokenRendering() }
     }
 
     private func tint(_ color: NSColor, local: NSRange, in paragraph: NSRange) {
@@ -419,36 +494,63 @@ final class StickyTextView: NSTextView {
         textLayoutManager?.setRenderingAttributes([.foregroundColor: color], for: range)
     }
 
-    /// Makes sure every checklist paragraph carries exactly one id of its own.
+    /// Makes sure every checklist paragraph carries exactly one id, uniformly, and that no
+    /// two paragraphs share one.
     ///
     /// The explicit paths (`setKind`, `insertNewline`) mint ids themselves, but they can't
-    /// cover everything: pasting a copied checklist would otherwise clone its ids, and two
-    /// paragraphs sharing one id means two items fighting over a single Notion row. Runs
-    /// before the text is handed to the store, and never through `didChangeText`, so it
-    /// adds no undo step and can't re-enter.
+    /// cover everything. Two cases matter, and both used to silently change a line's
+    /// identity — which makes sync archive the row that line owned and create a new one:
+    ///
+    /// - Typing at the very start of a line inherits the *previous* paragraph's typing
+    ///   attributes, so the first character — the one `todoID(at:)` reads — starts
+    ///   reporting the wrong id while the rest of the line still holds the right one.
+    /// - Pasting a copied checklist clones ids outright.
+    ///
+    /// So identity is decided by which id covers the most of the paragraph, not by whatever
+    /// happens to sit at character zero, and the winning id is then stamped across the whole
+    /// paragraph so the ambiguity doesn't survive. Runs before the text reaches the store,
+    /// and never through `didChangeText`, so it adds no undo step and can't re-enter.
     @discardableResult
     func normalizeTodoIDs() -> Bool {
         guard !isNormalizingTodoIDs, let storage = textStorage, storage.length > 0 else { return false }
 
-        var seen = Set<String>()
-        var fixes: [NSRange] = []
+        var claimed = Set<String>()
+        var fixes: [(range: NSRange, id: String)] = []
+
         for paragraph in storage.paragraphRanges(
             intersecting: NSRange(location: 0, length: storage.length)
         ) {
             guard storage.kind(at: paragraph.location) == .todo else { continue }
-            if let existing = storage.todoID(at: paragraph.location), seen.insert(existing).inserted {
-                continue
+
+            // How much of this paragraph each id actually covers.
+            var coverage: [String: Int] = [:]
+            storage.enumerateAttribute(.stickyTodoID, in: paragraph, options: []) { value, sub, _ in
+                if let id = value as? String { coverage[id, default: 0] += sub.length }
             }
-            fixes.append(paragraph)
+
+            // The best id still unclaimed by an earlier paragraph; a tie breaks
+            // deterministically so this can't oscillate between runs.
+            let winner = coverage
+                .filter { !claimed.contains($0.key) }
+                .max { ($0.value, $1.key) < ($1.value, $0.key) }?.key
+
+            if let winner {
+                claimed.insert(winner)
+                // Already uniform across the whole paragraph — nothing to write.
+                if coverage.count == 1, coverage[winner] == paragraph.length { continue }
+                fixes.append((paragraph, winner))
+            } else {
+                var fresh = UUID().uuidString
+                while !claimed.insert(fresh).inserted { fresh = UUID().uuidString }
+                fixes.append((paragraph, fresh))
+            }
         }
         guard !fixes.isEmpty else { return false }
 
         isNormalizingTodoIDs = true
         storage.beginEditing()
-        for paragraph in fixes {
-            var fresh = UUID().uuidString
-            while !seen.insert(fresh).inserted { fresh = UUID().uuidString }
-            storage.addAttribute(.stickyTodoID, value: fresh, range: paragraph)
+        for fix in fixes {
+            storage.addAttribute(.stickyTodoID, value: fix.id, range: fix.range)
         }
         storage.endEditing()
         isNormalizingTodoIDs = false
@@ -635,6 +737,13 @@ final class StickyTextView: NSTextView {
         recomputeMarkers()
         needsDisplay = true
     }
+
+    // Paste needs no id handling. The pasteboard carries RTF, which cannot represent
+    // custom attributes, so `stickyTodoID` (and `stickyKind` with it) is dropped in the
+    // round trip — verified against `NSPasteboard`. Pasted text therefore arrives with no
+    // id at all, which `normalizeTodoIDs` already handles by minting a fresh one. An
+    // override here would only have been able to run *after* `super.paste` had already
+    // notified the delegate, persisting one id assignment and then diverging from it.
 
     /// Markdown-style prefixes convert on the space that completes them.
     override func insertText(_ string: Any, replacementRange: NSRange) {
