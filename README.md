@@ -122,12 +122,15 @@ bar takes an internal integration secret and will either build a correctly shape
 for you, or connect to one you already have — including Notion's own **Tasks Tracker**
 template.
 
-Columns are matched by name and type, so an existing database works as long as it has the
-right shapes. Completion maps to a `checkbox` if there is one, and otherwise to a `status`
-column — ticking a box in a note moves the task between that column's To-do and Complete
-groups, which is how Notion's task templates model it. A column is only ever used when its
-name says what it is: a database with no `Category` column simply doesn't receive
-categories, rather than having them written into whichever select happened to be first.
+Columns are matched by name first — `Due`/`Due date`/`Deadline`, `Category`/`Tag`/`List`,
+and so on. Failing that, a column can still be matched by type alone, but only when the
+database has exactly one of that type, so the choice is unambiguous. Two selects named
+`Priority` and `Effort level` will never have categories guessed into one of them; a
+database with no category column simply doesn't receive categories.
+
+Completion maps to a `checkbox` if there is one, and otherwise to a `status` column —
+ticking a box in a note moves the task between that column's To-do and Complete groups,
+which is how Notion's own task templates model it.
 
 Three tokens work on any checklist line. They stay in the note as plain text; only the
 sync layer strips them out of the title it sends:

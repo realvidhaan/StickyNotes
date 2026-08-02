@@ -233,30 +233,42 @@ enum NotionAPIClient {
             }.sorted()
         }
 
-        /// Matches a column by name against a list of names that actually mean the thing,
-        /// falling back to the only column of that type when there is exactly one.
+        /// Matches a column by name against a list of names that actually mean the thing.
         ///
         /// Deliberately not "any column of the right type". Notion's own task template has
         /// two selects — Priority and Effort level — and a loose match happily filed every
         /// category into Effort level. Writing real data into a column that merely happens
         /// to have the right *type* is worse than not mapping it at all.
-        func pick(_ aliases: [String], ofType type: String, excluding taken: Set<String> = []) -> String? {
-            let candidates = names(ofType: type).filter { !taken.contains($0) }
+        ///
+        /// `soleFallback` allows an unnamed match only when the database has exactly one
+        /// column of that type *in total*. Counting what's left after another field claimed
+        /// its match is what caused the Effort level bug: two selects are ambiguous, and
+        /// stay ambiguous after one of them is taken.
+        func pick(
+            _ aliases: [String], ofType type: String,
+            excluding taken: Set<String> = [], soleFallback: Bool = true
+        ) -> String? {
+            let all = names(ofType: type)
+            let candidates = all.filter { !taken.contains($0) }
             if let named = candidates.first(where: { candidate in
                 aliases.contains { $0.caseInsensitiveCompare(candidate) == .orderedSame }
             }) { return named }
-            return candidates.count == 1 ? candidates.first : nil
+            guard soleFallback, all.count == 1 else { return nil }
+            return candidates.first
         }
 
         guard let title = names(ofType: "title").first else {
             throw NotionError.missingTitleProperty
         }
 
-        // Both are selects, so whichever is claimed first must not be claimed again.
-        let priority = pick(["Priority", "Urgency"], ofType: "select")
+        // Both are selects, so whichever is claimed first must not be claimed again — and
+        // neither may fall back to "the one that's left", which is how a category ended up
+        // in Effort level. A select has to be named for what it is.
+        let priority = pick(["Priority", "Urgency"], ofType: "select", soleFallback: false)
         let category = pick(["Category", "Categories", "Tag", "Tags", "List", "Project"],
                             ofType: "select",
-                            excluding: Set([priority].compactMap { $0 }))
+                            excluding: Set([priority].compactMap { $0 }),
+                            soleFallback: false)
 
         // Completion is a checkbox in our own database and a `status` column in Notion's
         // task templates; support both rather than only the shape we happen to create.
@@ -266,7 +278,6 @@ enum NotionAPIClient {
         var statusOpen: String?
         if checkbox == nil, let status = pick(["Status"], ofType: "status"),
            let config = (properties[status] as? [String: Any])?["status"] as? [String: Any] {
-            statusProperty = status
             let options = (config["options"] as? [[String: Any]]) ?? []
             let groups = (config["groups"] as? [[String: Any]]) ?? []
             func firstOption(inGroupNamed wanted: [String]) -> String? {
@@ -277,8 +288,16 @@ enum NotionAPIClient {
                 let ids = Set((group["option_ids"] as? [String]) ?? [])
                 return options.first { ids.contains(($0["id"] as? String) ?? "") }?["name"] as? String
             }
-            statusDone = firstOption(inGroupNamed: ["Complete", "Done"])
-            statusOpen = firstOption(inGroupNamed: ["To-do", "Todo", "Not started"])
+            let done = firstOption(inGroupNamed: ["Complete", "Done"])
+            let open = firstOption(inGroupNamed: ["To-do", "Todo", "Not started"])
+            // Both directions or neither. With only one resolved, un-ticking would write
+            // nothing and leave a task stuck in Complete forever — worse than never having
+            // mapped the column.
+            if let done, let open {
+                statusProperty = status
+                statusDone = done
+                statusOpen = open
+            }
         }
 
         return NotionSchema(
