@@ -118,8 +118,16 @@ Checkboxes are clickable; clicking one strikes the line through, and ⌘Z undoes
 
 Checklist items sync one way to a Notion database — new, edited, ticked and deleted items
 all push automatically about a second after you stop typing. **Notion Sync…** in the menu
-bar takes an internal integration secret and will build a correctly shaped database for
-you inside any page you've shared with that integration.
+bar takes an internal integration secret and will either build a correctly shaped database
+for you, or connect to one you already have — including Notion's own **Tasks Tracker**
+template.
+
+Columns are matched by name and type, so an existing database works as long as it has the
+right shapes. Completion maps to a `checkbox` if there is one, and otherwise to a `status`
+column — ticking a box in a note moves the task between that column's To-do and Complete
+groups, which is how Notion's task templates model it. A column is only ever used when its
+name says what it is: a database with no `Category` column simply doesn't receive
+categories, rather than having them written into whichever select happened to be first.
 
 Three tokens work on any checklist line. They stay in the note as plain text; only the
 sync layer strips them out of the title it sends:
