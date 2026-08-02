@@ -181,7 +181,10 @@ final class NotionSyncCoordinator: NoteSyncHook {
             try await NotionAPIClient.archivePage(entry.pageID, token: token)
             state.entries[todoID] = nil
             succeeded()
-        } catch NotionError.http(let status, _) where status == 404 {
+        } catch let error as NotionError where error.meansPageIsGone {
+            // Already deleted or already in the trash — the outcome we wanted. Drop the
+            // mapping either way, or a later edit matches a stale entry and skips creating
+            // the page it needs.
             state.entries[todoID] = nil
         } catch {
             failed(error)

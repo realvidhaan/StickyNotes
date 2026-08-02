@@ -663,6 +663,28 @@ final class StickyTextView: NSTextView {
         needsDisplay = true
     }
 
+    /// Pasted checklist items are new items, never the ones they were copied from.
+    ///
+    /// Identity belongs to the paragraph an id was minted in. Without stripping it here, a
+    /// copy pasted *above* its original arrives holding the same id, and whichever
+    /// paragraph normalisation reached first would claim it — handing the original's Notion
+    /// row to the copy and archiving the original. Two paragraphs that fully share an id
+    /// are indistinguishable after the fact, so the ambiguity has to be prevented at the
+    /// point it's created rather than resolved later.
+    override func paste(_ sender: Any?) {
+        let start = selectedRange().location
+        super.paste(sender)
+        let end = selectedRange().location
+        guard end > start, let storage = textStorage else { return }
+
+        storage.removeAttribute(.stickyTodoID, range: NSRange(location: start, length: end - start))
+        // Mints fresh ids for whatever that just left id-less.
+        normalizeTodoIDs()
+        recomputeMarkers()
+        refreshTokenRendering()
+        needsDisplay = true
+    }
+
     /// Markdown-style prefixes convert on the space that completes them.
     override func insertText(_ string: Any, replacementRange: NSRange) {
         super.insertText(string, replacementRange: replacementRange)
