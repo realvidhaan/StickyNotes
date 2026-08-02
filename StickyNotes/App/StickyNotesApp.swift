@@ -87,10 +87,16 @@ struct StickyNotesApp: App {
         }
     }
 
+    /// Built once each. `DateFormatter` is expensive to construct, and this runs per item
+    /// every time the menu is opened.
+    private static let dayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("dMMM")
+        return f
+    }()
+
     private static func dueLabel(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = Calendar.current.isDateInToday(date) ? "'today'" : "d MMM"
-        return formatter.string(from: date)
+        Calendar.current.isDateInToday(date) ? "today" : dayFormatter.string(from: date)
     }
 }
 
