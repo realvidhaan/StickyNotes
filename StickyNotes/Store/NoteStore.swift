@@ -29,6 +29,10 @@ final class NoteStore {
     private var pendingSaves: [UUID: Task<Void, Never>] = [:]
     private static let autosaveDelay: Duration = .milliseconds(400)
 
+    /// Notified after every content change. Weak and optional so the store keeps working —
+    /// and keeps being testable — with nothing attached.
+    weak var syncHook: (any NoteSyncHook)?
+
     // MARK: - Loading
 
     func loadAll() {
@@ -53,6 +57,7 @@ final class NoteStore {
                     if !note.title.isEmpty { saveMetadataNow(note) }
                 }
                 notes[note.id] = note
+                backfillTodoIDs(note.id)
             } catch {
                 // One corrupt note must never stop the others from loading.
                 log.error("skipping unreadable note at \(url.lastPathComponent): \(error.localizedDescription)")
@@ -110,6 +115,8 @@ final class NoteStore {
     /// A hard delete here would be unrecoverable — the note's undo manager dies with its window.
     func moveToTrash(_ id: UUID) {
         guard notes[id] != nil else { return }
+        // Before the files move, so the hook still sees a coherent world.
+        syncHook?.noteWasTrashed(id)
         pendingSaves[id]?.cancel()
         pendingSaves[id] = nil
         let fm = FileManager.default
@@ -156,6 +163,29 @@ final class NoteStore {
             notes[id] = note
         }
         scheduleSave(id)
+        syncHook?.noteTextDidChange(id)
+    }
+
+    /// The newest text for a note, whether or not it has reached disk yet.
+    ///
+    /// `text(for:)` reads the file; anything edited in the last few hundred milliseconds is
+    /// still sitting in `pendingText`. Sync has to see the newer of the two or it pushes
+    /// stale content.
+    func currentText(for id: UUID) -> NSAttributedString? {
+        pendingText[id] ?? text(for: id)
+    }
+
+    /// Gives an id to checklist items written before Notion sync existed.
+    ///
+    /// Runs once per note at load. Ticking a box doesn't route through `setKind`, so
+    /// without this pass those items would never get one and would never sync.
+    private func backfillTodoIDs(_ id: UUID) {
+        guard let text = text(for: id),
+              let updated = TodoParser.backfillMissingIDs(in: text)
+        else { return }
+        pendingText[id] = updated
+        flush(id)
+        log.info("backfilled todo ids for \(id.uuidString, privacy: .public)")
     }
 
     /// First non-empty line, for the menu-bar list.

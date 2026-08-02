@@ -42,6 +42,7 @@ for free.
 | `App/` | `@main`, app delegate, menu bar |
 | `Model/` | `Note`, `NoteAppearance` — plain codable value types |
 | `Store/` | JSON metadata + archived `NSAttributedString` text, debounced autosave |
+| `Sync/` | Notion push: token parsing, diffing, API client, keychain |
 | `Editor/` | The `NSTextView` subclass, its SwiftUI bridge, paragraph kinds, typography |
 | `Paper/` | Note shape and corner curl (Phase 2) |
 | `Window/` | `NotePanel`, window lifecycle, multi-display clamping |
@@ -112,6 +113,33 @@ with no confirmation is a trap. Hidden notes come back from the menu-bar list, a
 ones from **Recently Deleted** there.
 
 Checkboxes are clickable; clicking one strikes the line through, and ⌘Z undoes it.
+
+## Notion sync
+
+Checklist items sync one way to a Notion database — new, edited, ticked and deleted items
+all push automatically about a second after you stop typing. **Notion Sync…** in the menu
+bar takes an internal integration secret and will build a correctly shaped database for
+you inside any page you've shared with that integration.
+
+Three tokens work on any checklist line. They stay in the note as plain text; only the
+sync layer strips them out of the title it sends:
+
+| Type | Get |
+|---|---|
+| `@work: ` | Files it under that category instead of the note's title |
+| `^fri` | A due date — also `^today`, `^tomorrow`, `^8/9`, `^2026-08-09` |
+| `!` `!!` `!!!` | Low, medium, high priority |
+
+Tags render as a chip, a due date gets a calendar mark and turns red once it's late, and
+priority colours the checkbox. Setting a priority or ticking a box re-sorts the list —
+open items first, most urgent at the top — with the moved lines animating into place
+(instantly instead, if Reduce Motion is on).
+
+Notes are per-note excludable from sync via the ⋯ menu, and anything due today or overdue
+is collected under **Due & Overdue** in the menu bar, computed locally with no API call.
+
+Sync is one way by design. Notion has no way to push changes into a local menu-bar app,
+so editing in Notion won't flow back.
 
 ## Status
 

@@ -47,6 +47,38 @@ final class NoteWindowManager {
         store.notes.values.sorted { $0.modifiedAt > $1.modifiedAt }
     }
 
+    /// An open checklist item that has come due.
+    struct DueItem: Identifiable {
+        let id: String
+        let title: String
+        let noteID: UUID
+        let due: Date
+        let isOverdue: Bool
+    }
+
+    /// Everything due today or already late, across every note.
+    ///
+    /// Answered entirely from local text — no Notion round trip — because the parser that
+    /// sync uses works just as well as a query engine, and the menu has to open instantly.
+    func dueTodos() -> [DueItem] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        var items: [DueItem] = []
+
+        for note in store.notes.values {
+            guard let text = store.currentText(for: note.id) else { continue }
+            for todo in TodoParser.todos(in: text, note: note) {
+                guard !todo.checked, let due = todo.due else { continue }
+                let day = calendar.startOfDay(for: due)
+                guard day <= today else { continue }
+                items.append(DueItem(
+                    id: todo.id, title: todo.title, noteID: note.id,
+                    due: due, isOverdue: day < today))
+            }
+        }
+        return items.sorted { $0.due < $1.due }
+    }
+
     func isOpen(_ id: UUID) -> Bool { controllers[id] != nil }
 
     /// Re-reads a note's text from the store into its open window.
@@ -207,6 +239,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
             },
             onFloatingChange: { [weak self] on in self?.setFloating(on) },
             onAllSpacesChange: { [weak self] on in self?.setAllSpaces(on) },
+            onExcludedFromSyncChange: { [weak self] on in self?.setExcludedFromSync(on) },
             onHide: { [weak self] in self?.hide() },
             onDelete: { [weak self] in self?.closeAndTrash() },
             onTextViewReady: { [weak self] view in self?.textView = view }
@@ -250,6 +283,15 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
         store.update(note)
         panel.apply(allSpaces: on)
         panel.orderFrontRegardless()
+        refreshContent()
+    }
+
+    /// Excluding a note doesn't just stop future pushes — the store update makes the next
+    /// sync pass archive whatever this note already has in Notion.
+    private func setExcludedFromSync(_ on: Bool) {
+        note.excludedFromNotionSync = on
+        store.update(note)
+        store.syncHook?.noteTextDidChange(note.id)
         refreshContent()
     }
 

@@ -13,6 +13,21 @@ final class StickyTextView: NSTextView {
         let paragraph: NSRange
         let kind: ParagraphKind
         let checked: Bool
+        var priority: TodoPriority?
+        var chips: [Chip] = []
+    }
+
+    /// The background drawn behind an inline token (`@work:`, `^fri`). One per line the
+    /// token wraps onto, which is why it's a list rather than a rect.
+    struct Chip {
+        enum Role { case tag, due }
+        let role: Role
+        let rect: NSRect
+        let overdue: Bool
+        /// Where the calendar mark is drawn: exactly over the `^` that was typed, which is
+        /// hidden to make room. Borrowing the character's own space is what keeps the chip
+        /// from having to reach left and clip the word in front of it.
+        var glyphRect: NSRect?
     }
 
     var paper: NoteAppearance = .pink {
@@ -20,6 +35,13 @@ final class StickyTextView: NSTextView {
     }
 
     private(set) var markers: [Marker] = []
+
+    /// Set while a reorder animation is flying: the real text under it is hidden so the
+    /// moving snapshots aren't doubled up by what they're standing in for.
+    var hiddenRunRange: NSRange?
+
+    var reorderTask: Task<Void, Never>?
+    private var isNormalizingTodoIDs = false
 
     // MARK: - Marker geometry
 
@@ -84,6 +106,76 @@ final class StickyTextView: NSTextView {
             markers.append(Marker(rect: rect, paragraph: paragraph, kind: kind, checked: checked))
             return true
         }
+
+        // Token geometry needs `enumerateTextSegments`, which must not be run nested inside
+        // the fragment enumeration above — so it gets a pass of its own.
+        annotateTodoTokens(in: storage)
+    }
+
+    /// Fills in each checklist marker's priority and chip rects.
+    private func annotateTodoTokens(in storage: NSTextStorage) {
+        let ns = storage.string as NSString
+        for index in markers.indices where markers[index].kind == .todo {
+            let paragraph = markers[index].paragraph
+            guard paragraph.length > 0,
+                  NSMaxRange(paragraph) <= ns.length
+            else { continue }
+
+            let line = TodoSyntax.parse(ns.substring(with: paragraph).trimmingCharacters(in: .newlines))
+            markers[index].priority = line.priority
+
+            var chips: [Chip] = []
+            if let tag = line.categoryRange {
+                chips += chipRects(.tag, local: tag, in: paragraph, overdue: false)
+            }
+            if let due = line.dueRange {
+                var dueChips = chipRects(.due, local: due, in: paragraph, overdue: line.isOverdue)
+                // The caret is always the token's first character, so only the first chip
+                // (the one before any wrap) carries the mark.
+                if !dueChips.isEmpty,
+                   let caret = rects(for: NSRange(
+                    location: paragraph.location + due.location, length: 1)).first {
+                    dueChips[0].glyphRect = NSRect(
+                        x: caret.midX - 5, y: caret.midY - 5, width: 10, height: 10)
+                }
+                chips += dueChips
+            }
+            markers[index].chips = chips
+        }
+    }
+
+    private func chipRects(
+        _ role: Chip.Role, local: NSRange, in paragraph: NSRange, overdue: Bool
+    ) -> [Chip] {
+        let document = NSRange(location: paragraph.location + local.location, length: local.length)
+        return rects(for: document).map { Chip(role: role, rect: $0, overdue: overdue) }
+    }
+
+    /// View-space rects covering a character range, one per line it spans.
+    private func rects(for range: NSRange) -> [NSRect] {
+        guard let layoutManager = textLayoutManager,
+              let textRange = textRange(for: range)
+        else { return [] }
+        var result: [NSRect] = []
+        layoutManager.enumerateTextSegments(in: textRange, type: .standard, options: []) {
+            _, rect, _, _ in
+            var rect = rect
+            rect.origin.x += textContainerInset.width
+            rect.origin.y += textContainerInset.height
+            if rect.width > 0, rect.height > 0 { result.append(rect) }
+            return true
+        }
+        return result
+    }
+
+    func textRange(for range: NSRange) -> NSTextRange? {
+        guard let layoutManager = textLayoutManager,
+              let contentManager = layoutManager.textContentManager,
+              let start = contentManager.location(
+                contentManager.documentRange.location, offsetBy: range.location),
+              let end = contentManager.location(start, offsetBy: range.length)
+        else { return nil }
+        return NSTextRange(location: start, end: end)
     }
 
     // MARK: - Drawing
@@ -93,17 +185,54 @@ final class StickyTextView: NSTextView {
         recomputeMarkers()
         let ink = paper.chrome.nsColor
         for marker in markers {
+            // A line that a reorder animation is currently flying is drawn by its snapshot,
+            // not by us — drawing both would ghost.
+            if let hidden = hiddenRunRange,
+               NSLocationInRange(marker.paragraph.location, hidden) { continue }
+
+            drawChips(marker)
             switch marker.kind {
-            case .todo: drawCheckbox(marker, ink: ink)
+            case .todo:
+                drawCheckbox(marker, ink: ink)
             case .bullet: drawBullet(marker, ink: ink)
             case .body, .h1: break
             }
         }
     }
 
+    private func drawChips(_ marker: Marker) {
+        for chip in marker.chips {
+            let style = chip.role == .tag
+                ? TodoChrome.tag(on: paper)
+                : TodoChrome.due(on: paper, overdue: chip.overdue)
+
+            let rect = chip.rect.insetBy(dx: -3, dy: -0.5)
+            style.fill.setFill()
+            NSBezierPath(roundedRect: rect,
+                         xRadius: TodoChrome.chipRadius,
+                         yRadius: TodoChrome.chipRadius).fill()
+
+            if let glyphRect = chip.glyphRect, let glyph = TodoChrome.calendarGlyph(tinted: style.text) {
+                // This view is flipped; `respectFlipped` is what keeps the icon upright.
+                glyph.draw(in: glyphRect, from: .zero, operation: .sourceOver,
+                           fraction: 1, respectFlipped: true, hints: nil)
+            }
+        }
+    }
+
+
     private func drawCheckbox(_ marker: Marker, ink: NSColor) {
         let path = NSBezierPath(roundedRect: marker.rect, xRadius: 3.5, yRadius: 3.5)
         path.lineWidth = 1.6
+        // Priority colours the box itself rather than adding a separate dot: the margin to
+        // the left of the box belongs to the text container and gets clipped, and one
+        // element carrying the signal beats two competing for 4pt of space.
+        if !marker.checked, let priority = marker.priority {
+            path.lineWidth = 2
+            TodoChrome.priority(priority, on: paper).setStroke()
+            path.stroke()
+            return
+        }
         if marker.checked {
             ink.withAlphaComponent(0.85).setFill()
             path.fill()
@@ -168,6 +297,9 @@ final class StickyTextView: NSTextView {
         didChangeText()
         recomputeMarkers()
         needsDisplay = true
+        // Snappier than the typing debounce: a click is a deliberate act, and the item
+        // sinking to the bottom is the feedback that it registered.
+        scheduleTodoReorder(after: .milliseconds(220))
     }
 
     /// Convert every paragraph touched by the selection to `kind`.
@@ -185,8 +317,12 @@ final class StickyTextView: NSTextView {
         // and restyle the wrong line.
         if selection.length == 0, caret.range == nil {
             let target = (toggle && caret.kind == kind) ? ParagraphKind.body : kind
-            typingAttributes = target.attributes(
+            var attributes = target.attributes(
                 indent: target.isList ? caret.indent : 0, ink: paper.ink.nsColor)
+            // The paragraph has no characters yet, so its identity has to ride along in the
+            // typing attributes until the first one is typed.
+            if target == .todo { attributes[.stickyTodoID] = UUID().uuidString }
+            typingAttributes = attributes
             recomputeMarkers()
             needsDisplay = true
             return
@@ -206,8 +342,18 @@ final class StickyTextView: NSTextView {
         for paragraph in paragraphs {
             let indent = storage.indent(at: paragraph.location)
             let ink = paper.ink.nsColor
+            let wasTodo = storage.kind(at: paragraph.location) == .todo
             storage.addAttributes(target.attributes(indent: indent, ink: ink), range: paragraph)
-            if target != .todo {
+            if target == .todo {
+                // A paragraph that was already a todo keeps the id it has: re-applying the
+                // kind to an existing item must not orphan the Notion row it owns. The
+                // selection can legitimately mix both, so this is decided per paragraph.
+                if !wasTodo || storage.todoID(at: paragraph.location) == nil {
+                    storage.addAttribute(.stickyTodoID, value: UUID().uuidString, range: paragraph)
+                }
+            } else {
+                // Dropping out of a checklist is what tells sync to archive the row.
+                storage.removeAttribute(.stickyTodoID, range: paragraph)
                 storage.removeAttribute(.stickyChecked, range: paragraph)
                 storage.removeAttribute(.strikethroughStyle, range: paragraph)
             }
@@ -221,10 +367,92 @@ final class StickyTextView: NSTextView {
         }
         storage.endEditing()
         didChangeText()
-        typingAttributes = target.attributes(
+        var typing = target.attributes(
             indent: storage.indent(at: first.location), ink: paper.ink.nsColor)
+        // Carry the caret paragraph's own id, so typing on into it doesn't mint a second.
+        if target == .todo, let id = storage.todoID(at: first.location) {
+            typing[.stickyTodoID] = id
+        }
+        typingAttributes = typing
         recomputeMarkers()
         needsDisplay = true
+    }
+
+    // MARK: - Todo identity
+
+    /// Colours the inline tokens without touching the document.
+    ///
+    /// Rendering attributes are exactly the right tool here: they are presentation-only, so
+    /// the blue never gets archived into the note, never survives into an RTF export, and
+    /// never has to be stripped back out when the token is edited away.
+    func refreshTokenRendering() {
+        guard let layoutManager = textLayoutManager, let storage = textStorage else { return }
+        layoutManager.setRenderingAttributes([:], for: layoutManager.documentRange)
+        guard storage.length > 0, hiddenRunRange == nil else { return }
+
+        let ns = storage.string as NSString
+        for paragraph in storage.paragraphRanges(
+            intersecting: NSRange(location: 0, length: storage.length)
+        ) {
+            guard storage.kind(at: paragraph.location) == .todo, paragraph.length > 0 else { continue }
+            let line = TodoSyntax.parse(ns.substring(with: paragraph).trimmingCharacters(in: .newlines))
+
+            if let range = line.categoryRange {
+                tint(TodoChrome.tag(on: paper).text, local: range, in: paragraph)
+            }
+            if let range = line.dueRange {
+                // The `^` itself goes transparent — the calendar mark is drawn in its place.
+                tint(.clear, local: NSRange(location: range.location, length: 1), in: paragraph)
+                tint(TodoChrome.due(on: paper, overdue: line.isOverdue).text,
+                     local: NSRange(location: range.location + 1, length: range.length - 1),
+                     in: paragraph)
+            }
+            if let range = line.priorityRange, let priority = line.priority {
+                tint(TodoChrome.priority(priority, on: paper), local: range, in: paragraph)
+            }
+        }
+    }
+
+    private func tint(_ color: NSColor, local: NSRange, in paragraph: NSRange) {
+        let document = NSRange(location: paragraph.location + local.location, length: local.length)
+        guard let range = textRange(for: document) else { return }
+        textLayoutManager?.setRenderingAttributes([.foregroundColor: color], for: range)
+    }
+
+    /// Makes sure every checklist paragraph carries exactly one id of its own.
+    ///
+    /// The explicit paths (`setKind`, `insertNewline`) mint ids themselves, but they can't
+    /// cover everything: pasting a copied checklist would otherwise clone its ids, and two
+    /// paragraphs sharing one id means two items fighting over a single Notion row. Runs
+    /// before the text is handed to the store, and never through `didChangeText`, so it
+    /// adds no undo step and can't re-enter.
+    @discardableResult
+    func normalizeTodoIDs() -> Bool {
+        guard !isNormalizingTodoIDs, let storage = textStorage, storage.length > 0 else { return false }
+
+        var seen = Set<String>()
+        var fixes: [NSRange] = []
+        for paragraph in storage.paragraphRanges(
+            intersecting: NSRange(location: 0, length: storage.length)
+        ) {
+            guard storage.kind(at: paragraph.location) == .todo else { continue }
+            if let existing = storage.todoID(at: paragraph.location), seen.insert(existing).inserted {
+                continue
+            }
+            fixes.append(paragraph)
+        }
+        guard !fixes.isEmpty else { return false }
+
+        isNormalizingTodoIDs = true
+        storage.beginEditing()
+        for paragraph in fixes {
+            var fresh = UUID().uuidString
+            while !seen.insert(fresh).inserted { fresh = UUID().uuidString }
+            storage.addAttribute(.stickyTodoID, value: fresh, range: paragraph)
+        }
+        storage.endEditing()
+        isNormalizingTodoIDs = false
+        return true
     }
 
     /// The kind the *next* typed character will take, which is the only source of truth for
@@ -319,9 +547,10 @@ final class StickyTextView: NSTextView {
 
         // Headings don't continue as headings; a continuation is never already done.
         let continuation: ParagraphKind = paragraph.kind == .h1 ? .body : paragraph.kind
-        let attributes = continuation.attributes(
+        var attributes = continuation.attributes(
             indent: continuation.isList ? paragraph.indent : 0,
             ink: paper.ink.nsColor)
+        if continuation == .todo { attributes[.stickyTodoID] = UUID().uuidString }
         typingAttributes = attributes
 
         if let storage = textStorage, selectedRange().location < storage.length {
@@ -331,6 +560,10 @@ final class StickyTextView: NSTextView {
             storage.beginEditing()
             storage.removeAttribute(.stickyChecked, range: newParagraph)
             storage.removeAttribute(.strikethroughStyle, range: newParagraph)
+            // Return pressed *mid-line* leaves the trailing half carrying the original
+            // paragraph's id. Clearing it before re-adding is what stops one Notion row
+            // being claimed by two paragraphs.
+            storage.removeAttribute(.stickyTodoID, range: newParagraph)
             storage.addAttributes(attributes, range: newParagraph)
             storage.endEditing()
         }

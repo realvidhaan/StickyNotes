@@ -19,6 +19,7 @@ struct NoteView: View {
     var onSizeChange: (CGSize) -> Void
     var onFloatingChange: (Bool) -> Void
     var onAllSpacesChange: (Bool) -> Void
+    var onExcludedFromSyncChange: (Bool) -> Void
     var onHide: () -> Void
     var onDelete: () -> Void
     var onTextViewReady: (StickyTextView) -> Void
@@ -81,6 +82,8 @@ struct NoteView: View {
                 onFloatingChange: onFloatingChange,
                 allSpaces: note.showsOnAllSpaces,
                 onAllSpacesChange: onAllSpacesChange,
+                excludedFromSync: note.excludedFromNotionSync,
+                onExcludedFromSyncChange: onExcludedFromSyncChange,
                 onDelete: onDelete)
             .frame(width: 26, height: 18)
 

@@ -23,6 +23,9 @@ struct Note: Codable, Identifiable, Equatable {
     /// First line of the note's text, kept here so the menu-bar list doesn't have to
     /// unarchive every note's rich text just to draw a label.
     var title: String
+    /// Keeps this note's checklist items out of Notion entirely — for scratch notes that
+    /// would only clutter a task list.
+    var excludedFromNotionSync: Bool
     var createdAt: Date
     var modifiedAt: Date
 
@@ -85,6 +88,7 @@ struct Note: Codable, Identifiable, Equatable {
         isHidden: Bool = false,
         showsOnAllSpaces: Bool = false,
         title: String = "",
+        excludedFromNotionSync: Bool = false,
         createdAt: Date = Date(),
         modifiedAt: Date = Date()
     ) {
@@ -97,6 +101,7 @@ struct Note: Codable, Identifiable, Equatable {
         self.isHidden = isHidden
         self.showsOnAllSpaces = showsOnAllSpaces
         self.title = title
+        self.excludedFromNotionSync = excludedFromNotionSync
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
     }
@@ -117,6 +122,7 @@ struct Note: Codable, Identifiable, Equatable {
         isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
         showsOnAllSpaces = try c.decodeIfPresent(Bool.self, forKey: .showsOnAllSpaces) ?? false
         title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        excludedFromNotionSync = try c.decodeIfPresent(Bool.self, forKey: .excludedFromNotionSync) ?? false
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         modifiedAt = try c.decodeIfPresent(Date.self, forKey: .modifiedAt) ?? createdAt
     }
