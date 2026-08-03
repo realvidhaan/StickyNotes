@@ -738,12 +738,64 @@ final class StickyTextView: NSTextView {
         needsDisplay = true
     }
 
-    // Paste needs no id handling. The pasteboard carries RTF, which cannot represent
-    // custom attributes, so `stickyTodoID` (and `stickyKind` with it) is dropped in the
-    // round trip — verified against `NSPasteboard`. Pasted text therefore arrives with no
-    // id at all, which `normalizeTodoIDs` already handles by minting a fresh one. An
-    // override here would only have been able to run *after* `super.paste` had already
-    // notified the delegate, persisting one id assignment and then diverging from it.
+    // MARK: - Copy and paste
+
+    /// The note's own archived representation, carried alongside the usual RTF.
+    ///
+    /// RTF has no way to express this app's custom paragraph attributes, so copying a
+    /// checklist item and pasting it gave back plain body text — checkbox, tick and indent
+    /// all gone. An archived `NSAttributedString` under a private type keeps them, while
+    /// other apps still receive the RTF and plain text they expect.
+    static let stickyPasteboardType = NSPasteboard.PasteboardType("com.vidhaan.stickynotes.sticky")
+
+    override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        [Self.stickyPasteboardType] + super.writablePasteboardTypes
+    }
+
+    override func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == Self.stickyPasteboardType else {
+            return super.writeSelection(to: pboard, type: type)
+        }
+        guard let storage = textStorage, selectedRange().length > 0,
+              let data = try? NSKeyedArchiver.archivedData(
+                withRootObject: storage.attributedSubstring(from: selectedRange()),
+                requiringSecureCoding: true)
+        else { return false }
+        pboard.setData(data, forType: Self.stickyPasteboardType)
+        return true
+    }
+
+    /// Listed first so a paste between notes prefers it over the lossy RTF.
+    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
+        [Self.stickyPasteboardType] + super.readablePasteboardTypes
+    }
+
+    override func readSelection(from pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+        guard type == Self.stickyPasteboardType else {
+            return super.readSelection(from: pboard, type: type)
+        }
+        guard let data = pboard.data(forType: Self.stickyPasteboardType),
+              let pasted = try? NSKeyedUnarchiver.unarchivedObject(
+                ofClasses: NoteStore.allowedTextClasses, from: data) as? NSAttributedString,
+              let storage = textStorage
+        else { return false }
+
+        // A pasted item is a new item. Identity belongs to the paragraph an id was minted
+        // in, so carrying one across would hand the copy the original's Notion row and
+        // archive the original. Stripped before insertion, so the delegate is notified
+        // once, with the text that will actually be kept.
+        let incoming = NSMutableAttributedString(attributedString: pasted)
+        incoming.removeAttribute(.stickyTodoID, range: NSRange(location: 0, length: incoming.length))
+
+        let target = rangeForUserTextChange
+        guard target.location != NSNotFound,
+              shouldChangeText(in: target, replacementString: incoming.string)
+        else { return false }
+
+        storage.replaceCharacters(in: target, with: incoming)
+        didChangeText()
+        return true
+    }
 
     /// Markdown-style prefixes convert on the space that completes them.
     override func insertText(_ string: Any, replacementRange: NSRange) {
@@ -779,6 +831,27 @@ final class StickyTextView: NSTextView {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        // Cut/copy/paste/select-all/undo normally arrive from the Edit menu, which this app
+        // has never had — so ⌘C, ⌘V and even the ⌘Z the README promises did nothing at all.
+        // Claimed here for the same reason the formatting shortcuts are.
+        if window?.firstResponder === self {
+            switch (flags, key) {
+            case ([.command], "x"):
+                return NSApp.sendAction(#selector(NSText.cut(_:)), to: self, from: nil)
+            case ([.command], "c"):
+                return NSApp.sendAction(#selector(NSText.copy(_:)), to: self, from: nil)
+            case ([.command], "v"):
+                return NSApp.sendAction(#selector(NSText.paste(_:)), to: self, from: nil)
+            case ([.command], "a"):
+                return NSApp.sendAction(#selector(NSText.selectAll(_:)), to: self, from: nil)
+            case ([.command], "z"):
+                undoManager?.undo(); return true
+            case ([.command, .shift], "z"):
+                undoManager?.redo(); return true
+            default: break
+            }
+        }
 
         switch (flags, key) {
         case ([.command], "b"): toggleTrait(.boldFontMask); return true
