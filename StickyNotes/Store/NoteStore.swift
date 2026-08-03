@@ -72,7 +72,7 @@ final class NoteStore {
     /// `NSAttributedString` allowed happens to work today, but any attribute value whose
     /// class isn't listed makes the *whole* decode throw — which would mean silently losing
     /// a note's contents. Being explicit is the difference between a rendering bug and data loss.
-    private static let allowedTextClasses: [AnyClass] = [
+    static let allowedTextClasses: [AnyClass] = [
         NSAttributedString.self, NSMutableAttributedString.self,
         NSParagraphStyle.self, NSMutableParagraphStyle.self,
         NSFont.self, NSColor.self, NSTextTab.self, NSTextAttachment.self,

@@ -223,6 +223,23 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Applies a change on top of the *store's* copy, not this controller's.
+    ///
+    /// `note` here is a value captured when the window opened. The store meanwhile updates
+    /// its own copy on every keystroke — title and `modifiedAt` — and writing this stale
+    /// one back reverted whatever it had learned since. Moving a window after typing was
+    /// enough to wipe the note's title, which is both its label in the menu bar and the
+    /// default category its to-dos sync under.
+    /// A note missing from the store has been trashed, and `update` would put it straight
+    /// back — a debounced geometry save landing just after a delete was enough to
+    /// resurrect it, file and all.
+    private func updateNote(_ change: (inout Note) -> Void) {
+        guard var current = store.notes[note.id] else { return }
+        change(&current)
+        note = current
+        store.update(current)
+    }
+
     private func makeContent() -> some View {
         NoteView(
             note: note,
@@ -261,8 +278,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
     }
 
     private func setAppearance(_ appearance: NoteAppearance) {
-        note.appearance = appearance
-        store.update(note)
+        updateNote { $0.appearance = appearance }
         applyBackdropAppearance()
         refreshContent()
         // The editor recolours inherited ink itself; markers follow the new paper.
@@ -271,16 +287,14 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
     }
 
     private func setFloating(_ on: Bool) {
-        note.isFloating = on
-        store.update(note)
+        updateNote { $0.isFloating = on }
         panel.apply(level: on)
         panel.orderFrontRegardless()
         refreshContent()
     }
 
     private func setAllSpaces(_ on: Bool) {
-        note.showsOnAllSpaces = on
-        store.update(note)
+        updateNote { $0.showsOnAllSpaces = on }
         panel.apply(allSpaces: on)
         panel.orderFrontRegardless()
         refreshContent()
@@ -289,8 +303,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
     /// Excluding a note doesn't just stop future pushes — the store update makes the next
     /// sync pass archive whatever this note already has in Notion.
     private func setExcludedFromSync(_ on: Bool) {
-        note.excludedFromNotionSync = on
-        store.update(note)
+        updateNote { $0.excludedFromNotionSync = on }
         store.syncHook?.noteTextDidChange(note.id)
         refreshContent()
     }
@@ -304,8 +317,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
         panel.setFrame(Screens.clampToVisible(frame, preferring: note.displayUUID),
                        display: true, animate: true)
         backdrop?.rebuildMask()
-        note.frame = panel.frame.insetBy(dx: Self.pad, dy: Self.pad)
-        store.update(note)
+        updateNote { $0.frame = panel.frame.insetBy(dx: Self.pad, dy: Self.pad) }
     }
 
     func reloadText() {
@@ -323,15 +335,18 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
 
     /// Closes the window but keeps the note. Recoverable from the menu bar.
     func hide() {
+        geometrySaveTask?.cancel()
         store.flush(note.id)
-        note.isHidden = true
-        store.update(note)
+        updateNote { $0.isHidden = true }
         panel.orderOut(nil)
         panel.delegate = nil
         onClose(note.id)
     }
 
     func closeAndTrash() {
+        // Before the note leaves the store: a geometry save still in its debounce would
+        // otherwise land afterwards and write the note straight back out.
+        geometrySaveTask?.cancel()
         store.flush(note.id)
         store.moveToTrash(note.id)
         panel.orderOut(nil)
@@ -362,9 +377,10 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
             self.backdrop?.rebuildMask()
-            self.note.frame = self.panel.frame.insetBy(dx: Self.pad, dy: Self.pad)
-            self.note.displayUUID = self.panel.screen.flatMap(Screens.uuid(for:))
-            self.store.update(self.note)
+            self.updateNote {
+                $0.frame = self.panel.frame.insetBy(dx: Self.pad, dy: Self.pad)
+                $0.displayUUID = self.panel.screen.flatMap(Screens.uuid(for:))
+            }
         }
     }
 }
