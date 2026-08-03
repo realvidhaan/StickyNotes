@@ -778,7 +778,16 @@ final class StickyTextView: NSTextView {
               let pasted = try? NSKeyedUnarchiver.unarchivedObject(
                 ofClasses: NoteStore.allowedTextClasses, from: data) as? NSAttributedString,
               let storage = textStorage
-        else { return false }
+        else {
+            // Returning false here would drop the paste entirely — `NSTextView` doesn't try
+            // the next type on its own once it has been handed one. Fall back to whatever
+            // standard representation is on the pasteboard, so an unreadable payload costs
+            // the custom attributes rather than the paste.
+            guard let fallback = pboard.availableType(from: super.readablePasteboardTypes) else {
+                return false
+            }
+            return super.readSelection(from: pboard, type: fallback)
+        }
 
         // A pasted item is a new item. Identity belongs to the paragraph an id was minted
         // in, so carrying one across would hand the copy the original's Notion row and

@@ -230,8 +230,11 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
     /// one back reverted whatever it had learned since. Moving a window after typing was
     /// enough to wipe the note's title, which is both its label in the menu bar and the
     /// default category its to-dos sync under.
+    /// A note missing from the store has been trashed, and `update` would put it straight
+    /// back — a debounced geometry save landing just after a delete was enough to
+    /// resurrect it, file and all.
     private func updateNote(_ change: (inout Note) -> Void) {
-        var current = store.notes[note.id] ?? note
+        guard var current = store.notes[note.id] else { return }
         change(&current)
         note = current
         store.update(current)
@@ -332,6 +335,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
 
     /// Closes the window but keeps the note. Recoverable from the menu bar.
     func hide() {
+        geometrySaveTask?.cancel()
         store.flush(note.id)
         updateNote { $0.isHidden = true }
         panel.orderOut(nil)
@@ -340,6 +344,9 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
     }
 
     func closeAndTrash() {
+        // Before the note leaves the store: a geometry save still in its debounce would
+        // otherwise land afterwards and write the note straight back out.
+        geometrySaveTask?.cancel()
         store.flush(note.id)
         store.moveToTrash(note.id)
         panel.orderOut(nil)
