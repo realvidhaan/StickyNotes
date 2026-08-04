@@ -26,6 +26,31 @@ enum TodoPriority: Int, Comparable, CaseIterable, Sendable {
     }
 }
 
+/// How long a checklist item will take. Typed as a standalone `/easy`, `/medium`, or
+/// `/hard` anywhere on the line — the same shape as the `!` priority token, not a
+/// paragraph-converting markdown shortcut.
+enum TodoEffort: String, CaseIterable, Sendable {
+    case easy, medium, hard
+
+    init?(slashToken: String) {
+        switch slashToken {
+        case "/easy": self = .easy
+        case "/medium": self = .medium
+        case "/hard": self = .hard
+        default: return nil
+        }
+    }
+
+    /// Matches the option names in the Notion database's Effort level column.
+    var notionName: String {
+        switch self {
+        case .easy: "Easy"
+        case .medium: "Medium"
+        case .hard: "Hard"
+        }
+    }
+}
+
 /// One checklist line, split into the parts that carry meaning.
 ///
 /// The tokens stay in the note as ordinary typed text — nothing here rewrites what was
@@ -38,11 +63,13 @@ struct TodoLine: Equatable {
     var category: String?
     var due: Date?
     var priority: TodoPriority?
+    var effort: TodoEffort?
 
     /// Token ranges, relative to the string passed to `parse`. Used only for drawing.
     var categoryRange: NSRange?
     var dueRange: NSRange?
     var priorityRange: NSRange?
+    var effortRange: NSRange?
 
     /// Overdue is measured in whole days: something due today is never overdue, however
     /// late in the day it is.
@@ -51,11 +78,15 @@ struct TodoLine: Equatable {
         return due < Calendar.current.startOfDay(for: Date())
     }
 
-    init(title: String, category: String? = nil, due: Date? = nil, priority: TodoPriority? = nil) {
+    init(
+        title: String, category: String? = nil, due: Date? = nil,
+        priority: TodoPriority? = nil, effort: TodoEffort? = nil
+    ) {
         self.title = title
         self.category = category
         self.due = due
         self.priority = priority
+        self.effort = effort
     }
 }
 
@@ -85,6 +116,11 @@ enum TodoSyntax {
             line.due = due.date
             line.dueRange = due.range
             consumed.append(due.range)
+        }
+        if let effort = effortToken(in: ns) {
+            line.effort = effort.value
+            line.effortRange = effort.range
+            consumed.append(effort.range)
         }
 
         line.title = strip(consumed, from: ns)
@@ -129,6 +165,23 @@ enum TodoSyntax {
         guard bangs.location != NSNotFound, let value = TodoPriority(bangCount: bangs.length)
         else { return nil }
         return (bangs, value)
+    }
+
+    // MARK: - Effort
+
+    private static let effortExpression = try? NSRegularExpression(
+        pattern: "(?:^|\\s)(/easy|/medium|/hard)(?=\\s|$)")
+
+    private static func effortToken(in ns: NSString) -> (range: NSRange, value: TodoEffort)? {
+        guard let expression = effortExpression else { return nil }
+        let full = NSRange(location: 0, length: ns.length)
+        guard let match = expression.firstMatch(in: ns as String, options: [], range: full)
+        else { return nil }
+        let token = match.range(at: 1)
+        guard token.location != NSNotFound,
+              let value = TodoEffort(slashToken: ns.substring(with: token))
+        else { return nil }
+        return (token, value)
     }
 
     // MARK: - Due date
