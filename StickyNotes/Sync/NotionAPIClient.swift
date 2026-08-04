@@ -19,6 +19,7 @@ struct NotionSchema: Codable, Equatable {
     var statusOpenOption: String?
     var categoryProperty: String?
     var priorityProperty: String?
+    var effortProperty: String?
     var dueProperty: String?
     var sourceNoteProperty: String?
 
@@ -34,6 +35,7 @@ struct NotionSchema: Codable, Equatable {
             categoryProperty.map { "Category → \($0)" } ?? "Category → not mapped",
             dueProperty.map { "Due → \($0)" },
             priorityProperty.map { "Priority → \($0)" },
+            effortProperty.map { "Effort level → \($0)" },
             sourceNoteProperty.map { "Source Note → \($0)" },
         ].compactMap { $0 }
         return found.joined(separator: "\n")
@@ -137,6 +139,11 @@ enum NotionAPIClient {
                         ["name": "Medium", "color": "yellow"],
                         ["name": "Low", "color": "gray"],
                     ]]],
+                    "Effort level": ["type": "select", "select": ["options": [
+                        ["name": "Easy", "color": "green"],
+                        ["name": "Medium", "color": "yellow"],
+                        ["name": "Hard", "color": "red"],
+                    ]]],
                     "Source Note": ["type": "rich_text", "rich_text": [:]],
                 ]
             ],
@@ -210,6 +217,14 @@ enum NotionAPIClient {
                 .map { ["select": ["name": $0.notionName]] as [String: Any] }
                 ?? ["select": NSNull()]
         }
+        if let effort = schema.effortProperty {
+            // Defaulting to "Easy" made every untagged item look deliberately triaged,
+            // defeating the point of typing `/easy` at all — leave the column blank
+            // instead, same as priority.
+            properties[effort] = todo.effort
+                .map { ["select": ["name": $0.notionName]] as [String: Any] }
+                ?? ["select": NSNull()]
+        }
         if let due = schema.dueProperty {
             properties[due] = todo.dueDay
                 .map { ["date": ["start": $0]] as [String: Any] }
@@ -270,14 +285,17 @@ enum NotionAPIClient {
             throw NotionError.missingTitleProperty
         }
 
-        // Both are selects, so whichever is claimed first must not be claimed again — and
-        // neither may fall back to "the one that's left", which is how a category ended up
+        // All three are selects, so whichever is claimed first must not be claimed again —
+        // and none may fall back to "the one that's left", which is how a category ended up
         // in Effort level. A select has to be named for what it is.
         let priority = pick(["Priority", "Urgency"], ofType: "select", soleFallback: false)
         let category = pick(["Category", "Categories", "Tag", "Tags", "List", "Project"],
                             ofType: "select",
                             excluding: Set([priority].compactMap { $0 }),
                             soleFallback: false)
+        let effort = pick(["Effort level", "Effort", "Size", "Estimate"], ofType: "select",
+                          excluding: Set([priority, category].compactMap { $0 }),
+                          soleFallback: false)
 
         // Completion is a checkbox in our own database and a `status` column in Notion's
         // task templates; support both rather than only the shape we happen to create.
@@ -317,6 +335,7 @@ enum NotionAPIClient {
             statusOpenOption: statusOpen,
             categoryProperty: category,
             priorityProperty: priority,
+            effortProperty: effort,
             dueProperty: pick(["Due", "Due date", "Date", "Deadline"], ofType: "date"),
             sourceNoteProperty: pick(["Source Note", "Description", "Notes"], ofType: "rich_text"))
     }

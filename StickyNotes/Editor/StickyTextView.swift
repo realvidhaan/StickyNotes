@@ -17,10 +17,10 @@ final class StickyTextView: NSTextView {
         var chips: [Chip] = []
     }
 
-    /// The background drawn behind an inline token (`@work:`, `^fri`). One per line the
-    /// token wraps onto, which is why it's a list rather than a rect.
+    /// The background drawn behind an inline token (`@work:`, `^fri`, `/hard`). One per line
+    /// the token wraps onto, which is why it's a list rather than a rect.
     struct Chip {
-        enum Role { case tag, due }
+        enum Role { case tag, due, effort(TodoEffort) }
         let role: Role
         let rect: NSRect
         let overdue: Bool
@@ -143,6 +143,9 @@ final class StickyTextView: NSTextView {
                 }
                 chips += dueChips
             }
+            if let effortRange = line.effortRange, let effort = line.effort {
+                chips += chipRects(.effort(effort), local: effortRange, in: paragraph, overdue: false)
+            }
             markers[index].chips = chips
         }
     }
@@ -205,9 +208,12 @@ final class StickyTextView: NSTextView {
 
     private func drawChips(_ marker: Marker) {
         for chip in marker.chips {
-            let style = chip.role == .tag
-                ? TodoChrome.tag(on: paper)
-                : TodoChrome.due(on: paper, overdue: chip.overdue)
+            let style: TodoChrome.Chip
+            switch chip.role {
+            case .tag: style = TodoChrome.tag(on: paper)
+            case .due: style = TodoChrome.due(on: paper, overdue: chip.overdue)
+            case .effort(let effort): style = TodoChrome.effort(effort, on: paper)
+            }
 
             let rect = chip.rect.insetBy(dx: -3, dy: -0.5)
             style.fill.setFill()
@@ -423,6 +429,9 @@ final class StickyTextView: NSTextView {
 
             if let range = line.categoryRange {
                 tint(TodoChrome.tag(on: paper).text, local: range, in: paragraph)
+            }
+            if let range = line.effortRange, let effort = line.effort {
+                tint(TodoChrome.effort(effort, on: paper).text, local: range, in: paragraph)
             }
             if let range = line.dueRange {
                 // The `^` itself goes transparent — the calendar mark is drawn in its place.

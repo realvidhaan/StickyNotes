@@ -16,6 +16,7 @@ struct NotionSyncState: Codable {
         var category: String
         var dueDay: String?
         var priority: Int?
+        var effort: String?
         var pushedAt: Date
 
         /// True when nothing Notion cares about has changed since the last push.
@@ -25,6 +26,7 @@ struct NotionSyncState: Codable {
                 && category == todo.category
                 && dueDay == todo.dueDay
                 && priority == todo.priority?.rawValue
+                && effort == todo.effort?.rawValue
         }
 
         init(pageID: String, todo: ParsedTodo, pushedAt: Date = Date()) {
@@ -35,6 +37,7 @@ struct NotionSyncState: Codable {
             self.category = todo.category
             self.dueDay = todo.dueDay
             self.priority = todo.priority?.rawValue
+            self.effort = todo.effort?.rawValue
             self.pushedAt = pushedAt
         }
     }

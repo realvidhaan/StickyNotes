@@ -9,6 +9,7 @@ struct ParsedTodo: Equatable, Identifiable {
     let category: String
     let due: Date?
     let priority: TodoPriority?
+    let effort: TodoEffort?
     /// The note this was typed in. Kept separate from `category` so re-tagging an item
     /// (`@long term:`) never loses track of where it actually lives.
     let sourceNote: String
@@ -36,6 +37,7 @@ enum TodoParser {
     static func todos(in text: NSAttributedString, note: Note) -> [ParsedTodo] {
         guard text.length > 0 else { return [] }
         let noteTitle = note.title.isEmpty ? "Untitled note" : note.title
+        let defaultCategory = header(in: text) ?? "To-do"
         let string = text.string as NSString
         var results: [ParsedTodo] = []
 
@@ -53,13 +55,36 @@ enum TodoParser {
                 id: id,
                 title: line.title,
                 checked: text.isChecked(at: paragraph.location),
-                category: line.category ?? noteTitle,
+                category: line.category ?? defaultCategory,
                 due: line.due,
                 priority: line.priority,
+                effort: line.effort,
                 sourceNote: noteTitle,
                 noteID: note.id))
         }
         return results
+    }
+
+    /// The note's own header: its first non-blank paragraph, but only when that paragraph
+    /// isn't itself a checklist item and isn't just a generic "this is a to-do list" label
+    /// ("To-do", "Todo List", "TO-DOS"). A note that opens with `[] hi` has no header of
+    /// its own — just its first task — so the category stays the plain "To-do" default
+    /// rather than becoming "hi". Reading `.stickyKind` off the rich text is what tells the
+    /// two cases apart; a note's plain-text title alone can't.
+    private static func header(in text: NSAttributedString) -> String? {
+        let ns = text.string as NSString
+        for paragraph in text.paragraphRanges(intersecting: NSRange(location: 0, length: text.length)) {
+            let content = ns.substring(with: paragraph).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !content.isEmpty else { continue }
+            guard text.kind(at: paragraph.location) != .todo else { return nil }
+            return isGenericTodoTitle(content) ? nil : content
+        }
+        return nil
+    }
+
+    private static func isGenericTodoTitle(_ title: String) -> Bool {
+        let normalized = title.lowercased().filter(\.isLetter)
+        return ["todo", "todos", "todolist", "todoslist"].contains(normalized)
     }
 
     /// Gives an id to any `.todo` paragraph that predates this feature.

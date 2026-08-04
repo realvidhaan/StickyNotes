@@ -42,6 +42,21 @@ enum TodoChrome {
         }
     }
 
+    /// Green/amber/red, matching the colours already seeded on the Notion side — a pastel
+    /// wash of the same hue behind full-strength text, the same formula as `tag`/`due`.
+    static func effort(_ effort: TodoEffort, on paper: NoteAppearance) -> Chip {
+        let text: NSColor
+        switch (effort, paper.isDark) {
+        case (.easy, false):  text = NSColor(srgbRed: 0.12, green: 0.45, blue: 0.27, alpha: 1)
+        case (.easy, true):   text = NSColor(srgbRed: 0.46, green: 0.82, blue: 0.58, alpha: 1)
+        case (.medium, false): text = NSColor(srgbRed: 0.78, green: 0.48, blue: 0.09, alpha: 1)
+        case (.medium, true):  text = NSColor(srgbRed: 1.00, green: 0.72, blue: 0.32, alpha: 1)
+        case (.hard, false):   text = NSColor(srgbRed: 0.74, green: 0.17, blue: 0.10, alpha: 1)
+        case (.hard, true):    text = NSColor(srgbRed: 1.00, green: 0.48, blue: 0.40, alpha: 1)
+        }
+        return Chip(fill: text.withAlphaComponent(paper.isDark ? 0.24 : 0.14), text: text)
+    }
+
     static func priority(_ priority: TodoPriority, on paper: NoteAppearance) -> NSColor {
         switch (priority, paper.isDark) {
         case (.low, false):    NSColor(srgbRed: 0.42, green: 0.44, blue: 0.48, alpha: 1)
