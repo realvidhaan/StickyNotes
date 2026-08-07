@@ -27,17 +27,21 @@ sleep 1
 echo "==> Building Release"
 DERIVED="$(mktemp -d)"
 trap 'rm -rf "$DERIVED"' EXIT
+# `grep` finding nothing to highlight is not a build failure, so the pipeline is run with
+# `errexit` off and xcodebuild's own status pulled out of PIPESTATUS immediately — putting
+# `|| true` on the pipeline itself would run `true` as the next pipeline, which overwrites
+# PIPESTATUS with its own before this could ever read it.
+set +e
 xcodebuild \
     -project "$REPO/StickyNotes.xcodeproj" \
     -scheme StickyNotes \
     -configuration Release \
     -derivedDataPath "$DERIVED" \
     build \
-    | grep -E "error:|warning:|BUILD" || true
-# `grep` finding nothing to highlight is not a build failure — xcodebuild's own exit
-# status, captured via PIPESTATUS before the grep pipeline can overwrite it, is what
-# actually decides whether to stop here.
-if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+    | grep -E "error:|warning:|BUILD"
+BUILD_STATUS="${PIPESTATUS[0]}"
+set -e
+if [ "$BUILD_STATUS" -ne 0 ]; then
     echo "Build failed" >&2
     exit 1
 fi
@@ -49,11 +53,18 @@ if [ ! -d "$BUILT" ]; then
 fi
 
 echo "==> Installing to $APP"
-rm -rf "$APP"
-cp -R "$BUILT" "$APP"
+# Staged next to the real thing and verified before it ever touches $APP — cp or codesign
+# failing partway through must never leave the previously-working install removed with
+# nothing (or something unverified) in its place.
+STAGED="$APP.new"
+rm -rf "$STAGED"
+cp -R "$BUILT" "$STAGED"
 
 echo "==> Verifying signature"
-codesign --verify --deep --strict "$APP"
+codesign --verify --deep --strict "$STAGED"
+
+rm -rf "$APP"
+mv "$STAGED" "$APP"
 
 # Xcode's own copy is a second record for the same bundle id — a real source of "I granted
 # the permission but the app still can't notify".
@@ -70,20 +81,29 @@ rm -rf ~/Library/Developer/Xcode/DerivedData/StickyNotes-*/Build/Products/*/Stic
 echo "==> Pruning stale registrations"
 # Belt and braces: anything else registered under this bundle id that isn't on disk any more,
 # from an earlier build or an older install location.
-"$LSREGISTER" -dump 2>/dev/null \
-    | grep -B40 "identifier: *com.vidhaan.stickynotes" \
-    | grep -oE "^path: +/[^(]*" | sed 's/^path: *//; s/ *$//' | sort -u \
-    | while read -r stale; do
-        if [ -n "$stale" ] && [ ! -d "$stale" ]; then
-            echo "    dropping $stale"
-            "$LSREGISTER" -u "$stale" 2>/dev/null || true
-        fi
-    done || true
-# On a first install nothing is registered yet, so the first `grep` above finds no match
-# and exits 1 — with `pipefail`, that failure belongs to the whole pipeline, including
-# `done`, and `set -e` would stop the script right there without it. A `true` on its own
-# line afterward is too late to matter: `set -e` already acted on the failing pipeline
-# before reaching it.
+#
+# The dump's own failure is checked on its own, separately from the parse below — otherwise
+# a blanket `|| true` at the end would just as happily swallow `lsregister -dump` itself
+# failing as it does the merely-empty case, and a dump that broke silently would look
+# identical to one that legitimately found nothing to prune.
+if ! DUMP="$("$LSREGISTER" -dump 2>/dev/null)"; then
+    echo "    warning: lsregister -dump failed; skipping stale-registration cleanup" >&2
+    DUMP=""
+fi
+if [ -n "$DUMP" ]; then
+    # On a first install nothing matches `identifier: ...` yet, and grep's own exit-1 for
+    # "no match" is what this `|| true` is guarding — real failures further up already
+    # exited via the dump check above, so nothing else is being hidden here.
+    echo "$DUMP" \
+        | grep -B40 "identifier: *com.vidhaan.stickynotes" \
+        | grep -oE "^path: +/[^(]*" | sed 's/^path: *//; s/ *$//' | sort -u \
+        | while read -r stale; do
+            if [ -n "$stale" ] && [ ! -d "$stale" ]; then
+                echo "    dropping $stale"
+                "$LSREGISTER" -u "$stale" 2>/dev/null || true
+            fi
+        done || true
+fi
 
 echo "==> Registering with LaunchServices"
 "$LSREGISTER" -f "$APP"
