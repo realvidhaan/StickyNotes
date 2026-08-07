@@ -78,6 +78,12 @@ enum TodoChrome {
         symbol("calendar", tinted: color)
     }
 
+    /// Notion's own reminder mark, drawn the same way as the calendar glyph — same size,
+    /// same tinting — so the two read as one family of chip rather than two different ones.
+    static func alarmGlyph(tinted color: NSColor) -> NSImage? {
+        symbol("alarm", tinted: color)
+    }
+
     private nonisolated(unsafe) static var cache: [String: NSImage] = [:]
 
     private static func symbol(_ name: String, tinted color: NSColor) -> NSImage? {

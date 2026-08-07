@@ -64,12 +64,31 @@ struct TodoLine: Equatable {
     var due: Date?
     var priority: TodoPriority?
     var effort: TodoEffort?
+    /// Hour/minute of a `remind:` token, in 24-hour form. `due` carries the day it applies
+    /// to — defaulted to today when `remind:` shows up with no `^date` of its own.
+    var remindHour: Int?
+    var remindMinute: Int?
+    /// Whether `remindHour` came from a bare 1–12 with no `am`/`pm`, and so could equally
+    /// mean the twelve hours later. `TodoParser` picks; see `TodoSyntax.hour24`.
+    var remindHourIsAmbiguous = false
 
     /// Token ranges, relative to the string passed to `parse`. Used only for drawing.
     var categoryRange: NSRange?
     var dueRange: NSRange?
     var priorityRange: NSRange?
     var effortRange: NSRange?
+    /// The literal `remind:` keyword, while it's still live text being typed. `nil` once
+    /// the editor has collapsed it into `remindMarker` — that transition is what the editor
+    /// watches for to know a line is done and ready to collapse.
+    var remindLabelRange: NSRange?
+    /// The typed time itself (`8:30`, `8:30pm`, `20:30`) — stays visible, chipped the same
+    /// way a due date's own text does.
+    var remindValueRange: NSRange?
+    /// The one character that becomes the alarm mark: the standalone `^` or the space
+    /// after a `^date` token while `remind:` is still live text, or `TodoSyntax.remindMarker`
+    /// once it's collapsed. Always exactly one character, which is what keeps hiding it as
+    /// simple as a due date's own caret.
+    var remindTriggerRange: NSRange?
 
     /// Overdue is measured in whole days: something due today is never overdue, however
     /// late in the day it is.
@@ -121,6 +140,23 @@ enum TodoSyntax {
             line.effort = effort.value
             line.effortRange = effort.range
             consumed.append(effort.range)
+        }
+        if let remind = remindToken(in: ns, dueRange: line.dueRange) {
+            line.remindHour = remind.hour
+            line.remindMinute = remind.minute
+            line.remindHourIsAmbiguous = remind.ambiguous
+            line.remindLabelRange = remind.label
+            line.remindValueRange = remind.value
+            line.remindTriggerRange = remind.trigger
+            consumed.append(remind.trigger)
+            if let label = remind.label { consumed.append(label) }
+            consumed.append(remind.value)
+            // `remind:` with no `^date` of its own means "today" — Notion still needs a day
+            // to hang the time on, and there is no more natural default than the one the
+            // line was typed on.
+            if line.due == nil {
+                line.due = Calendar.current.startOfDay(for: Date())
+            }
         }
 
         line.title = strip(consumed, from: ns)
@@ -281,6 +317,137 @@ enum TodoSyntax {
             return calendar.date(from: components)
         }
         return candidate
+    }
+
+    // MARK: - Reminder
+
+    /// Written in place of a spelled-out `remind:` the moment you move on from the line
+    /// that typed it — one character, so it can be hidden the exact way a due date's own
+    /// caret already is, with nothing left over to leave a gap. `U+FFFC` is Unicode's own
+    /// stand-in for "something non-textual is here", which is exactly the job it's doing.
+    static let remindMarker = "\u{FFFC}"
+
+    private static let remindExpression = try? NSRegularExpression(
+        pattern: "(remind:)\\s*(\\d{1,2})(?::([0-5]\\d))?\\s*([ap]m)?",
+        options: [.caseInsensitive])
+
+    private static let collapsedRemindExpression = try? NSRegularExpression(
+        pattern: NSRegularExpression.escapedPattern(for: remindMarker)
+            + "\\s*(\\d{1,2})(?::([0-5]\\d))?\\s*([ap]m)?")
+
+    /// `remind: <time>`, anchored immediately after `^` when the line has no date of its
+    /// own, or immediately after a `^<date>` token with exactly one separating space —
+    /// or, once the editor has collapsed it, `remindMarker` directly followed by the time.
+    ///
+    /// One trigger character either way — the standalone `^`, the space after a due date,
+    /// or the marker itself — which is what the editor hides to make room for the alarm
+    /// mark. Requiring the live form to sit right after one of those, rather than searching
+    /// the whole line for the word "remind", is what keeps an ordinary sentence containing
+    /// "remind" from being mistaken for the token.
+    private static func remindToken(
+        in ns: NSString, dueRange: NSRange?
+    ) -> (trigger: NSRange, label: NSRange?, value: NSRange, hour: Int, minute: Int, ambiguous: Bool)? {
+        if let collapsed = collapsedRemindToken(in: ns) { return collapsed }
+
+        guard let expression = remindExpression else { return nil }
+
+        let trigger: NSRange
+        if let dueRange {
+            let spaceLocation = NSMaxRange(dueRange)
+            guard spaceLocation < ns.length, isSpace(ns.character(at: spaceLocation)) else { return nil }
+            trigger = NSRange(location: spaceLocation, length: 1)
+        } else {
+            let caret = ns.range(of: "^")
+            guard caret.location != NSNotFound else { return nil }
+            trigger = caret
+        }
+
+        let start = NSMaxRange(trigger)
+        guard start <= ns.length else { return nil }
+        let searchRange = NSRange(location: start, length: ns.length - start)
+        guard let match = expression.firstMatch(
+            in: ns as String, options: [.anchored], range: searchRange)
+        else { return nil }
+
+        let label = match.range(at: 1)
+        let hourRange = match.range(at: 2)
+        guard label.location != NSNotFound, hourRange.location != NSNotFound,
+              let rawHour = Int(ns.substring(with: hourRange))
+        else { return nil }
+
+        let minute = match.range(at: 3).location != NSNotFound
+            ? Int(ns.substring(with: match.range(at: 3))) ?? 0 : 0
+        let meridiem = match.range(at: 4).location != NSNotFound
+            ? ns.substring(with: match.range(at: 4)).lowercased() : nil
+        guard let time = hour24(rawHour, meridiem: meridiem) else { return nil }
+
+        // Starts at the hour digit itself, not at the end of the label — any whitespace
+        // typed between the colon and the time is neither hidden nor shown as part of the
+        // value, it just falls out of both ranges and reads as ordinary word-spacing.
+        let value = NSRange(location: hourRange.location, length: NSMaxRange(match.range) - hourRange.location)
+        return (trigger, label, value, time.hour, minute, time.ambiguous)
+    }
+
+    /// The already-collapsed form: `remindMarker` immediately followed by the time, with
+    /// no label left to hide because there's no longer a word to hide. `label` comes back
+    /// `nil` — that's the signal the editor uses to know this line is already done.
+    private static func collapsedRemindToken(
+        in ns: NSString
+    ) -> (trigger: NSRange, label: NSRange?, value: NSRange, hour: Int, minute: Int, ambiguous: Bool)? {
+        guard let expression = collapsedRemindExpression else { return nil }
+        let marker = ns.range(of: remindMarker)
+        guard marker.location != NSNotFound else { return nil }
+
+        let searchRange = NSRange(location: marker.location, length: ns.length - marker.location)
+        guard let match = expression.firstMatch(
+            in: ns as String, options: [.anchored], range: searchRange)
+        else { return nil }
+
+        let hourRange = match.range(at: 1)
+        guard hourRange.location != NSNotFound, let rawHour = Int(ns.substring(with: hourRange))
+        else { return nil }
+        let minute = match.range(at: 2).location != NSNotFound
+            ? Int(ns.substring(with: match.range(at: 2))) ?? 0 : 0
+        let meridiem = match.range(at: 3).location != NSNotFound
+            ? ns.substring(with: match.range(at: 3)).lowercased() : nil
+        guard let time = hour24(rawHour, meridiem: meridiem) else { return nil }
+
+        let value = NSRange(location: hourRange.location, length: NSMaxRange(match.range) - hourRange.location)
+        return (marker, nil, value, time.hour, minute, time.ambiguous)
+    }
+
+    /// How a reminder time is spelled back into the line once the editor has settled which
+    /// of the two readings of a bare hour was meant. Always explicit about `am`/`pm`, so
+    /// re-parsing it later can never reach a different answer than the one shown.
+    ///
+    /// Built by hand rather than with `DateFormatter`: this string has to survive being fed
+    /// back through `remindExpression`, and a locale using non-ASCII digits — or a 24-hour
+    /// clock, or a narrow no-break space before the meridiem — would produce something that
+    /// no longer matches the pattern that wrote it.
+    static func normalizedTime(hour: Int, minute: Int) -> String {
+        let meridiem = hour < 12 ? "am" : "pm"
+        let twelve = hour % 12 == 0 ? 12 : hour % 12
+        return String(format: "%d:%02d%@", twelve, minute, meridiem)
+    }
+
+    /// An explicit `am`/`pm` is always taken literally. A bare hour of 13 or more can only
+    /// be 24-hour, so it is unambiguous too.
+    ///
+    /// A bare hour of 1–12 is genuinely ambiguous, and reporting that is the whole point of
+    /// the second return value. Reading it as AM — which is what this used to do — meant
+    /// `remind: 8` typed at nine in the evening resolved to eight o'clock *that morning*,
+    /// thirteen hours in the past, and a past reminder is silently dropped. The single most
+    /// common way to type a reminder was therefore also a guaranteed way to get nothing at
+    /// all. `TodoParser` resolves the ambiguity against the clock instead; this only reports
+    /// it, because `TodoSyntax` is pure and has no business reading the time.
+    private static func hour24(_ raw: Int, meridiem: String?) -> (hour: Int, ambiguous: Bool)? {
+        if let meridiem {
+            guard (1...12).contains(raw) else { return nil }
+            if raw == 12 { return (meridiem == "am" ? 0 : 12, false) }
+            return (meridiem == "pm" ? raw + 12 : raw, false)
+        }
+        guard (0...23).contains(raw) else { return nil }
+        return (raw, (1...12).contains(raw))
     }
 
     // MARK: - Helpers
