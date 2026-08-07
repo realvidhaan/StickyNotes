@@ -122,14 +122,21 @@ final class NotionSyncCoordinator: NoteSyncHook {
         let live = Set(todos.map(\.id))
         var touched = false
 
+        // The item the caret is actually sitting in right now — held back from every branch
+        // below so a mid-word pause never pushes half-typed text, and an in-progress edit
+        // never archives the row it hasn't finished replacing yet. It syncs normally once
+        // the user moves on to a different line (`NoteStore.setActiveTodo` re-arms this
+        // debounce the moment that happens).
+        let active = store.activeTodo(for: noteID)
+
         // Anything this note used to own that isn't there any more. Deletion and "stopped
         // being a checklist line" are indistinguishable here, which is exactly right —
         // both mean the same thing to Notion.
-        for (id, entry) in state.entries where entry.noteID == noteID && !live.contains(id) {
+        for (id, entry) in state.entries where entry.noteID == noteID && !live.contains(id) && id != active {
             await archive(todoID: id, token: token)
             touched = true
         }
-        for todo in todos {
+        for todo in todos where todo.id != active {
             if await sync(todo, token: token, dataSourceID: dataSourceID, schema: schema) {
                 touched = true
             }
