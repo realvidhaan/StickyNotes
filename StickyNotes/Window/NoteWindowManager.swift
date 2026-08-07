@@ -229,7 +229,7 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
     /// its own copy on every keystroke — title and `modifiedAt` — and writing this stale
     /// one back reverted whatever it had learned since. Moving a window after typing was
     /// enough to wipe the note's title, which is both its label in the menu bar and the
-    /// default category its to-dos sync under.
+    /// "Source Note" its to-dos sync under.
     /// A note missing from the store has been trashed, and `update` would put it straight
     /// back — a debounced geometry save landing just after a delete was enough to
     /// resurrect it, file and all.
@@ -259,7 +259,13 @@ final class NoteWindowController: NSObject, NSWindowDelegate {
             onExcludedFromSyncChange: { [weak self] on in self?.setExcludedFromSync(on) },
             onHide: { [weak self] in self?.hide() },
             onDelete: { [weak self] in self?.closeAndTrash() },
-            onTextViewReady: { [weak self] view in self?.textView = view }
+            onTextViewReady: { [weak self] view in
+                self?.textView = view
+                view.onActiveTodoChange = { [weak self] id in
+                    guard let self else { return }
+                    self.store.setActiveTodo(id, for: self.note.id)
+                }
+            }
         )
     }
 
