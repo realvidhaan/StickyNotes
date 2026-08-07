@@ -33,6 +33,11 @@ final class NoteStore {
     /// and keeps being testable — with nothing attached.
     weak var syncHook: (any NoteSyncHook)?
 
+    /// The checklist item each note's caret is currently sitting in, if any. Sync consults
+    /// this to hold that one item back rather than pushing whatever partial text is on the
+    /// line the moment a debounce fires — see `setActiveTodo(_:for:)`.
+    private var activeTodo: [UUID: String] = [:]
+
     // MARK: - Loading
 
     func loadAll() {
@@ -119,6 +124,7 @@ final class NoteStore {
         syncHook?.noteWasTrashed(id)
         pendingSaves[id]?.cancel()
         pendingSaves[id] = nil
+        activeTodo[id] = nil
         let fm = FileManager.default
         for (live, trashed) in [
             (StoreLocation.metadataURL(id), StoreLocation.metadataURL(id, inTrash: true)),
@@ -173,6 +179,22 @@ final class NoteStore {
     /// stale content.
     func currentText(for id: UUID) -> NSAttributedString? {
         pendingText[id] ?? text(for: id)
+    }
+
+    /// Called as the caret moves between checklist items (or off them entirely).
+    ///
+    /// A change here means the *previous* active item, if any, just became eligible to
+    /// sync — the user has moved on from it. Re-poking the hook is what turns "left the
+    /// line" into an actual push, rather than leaving that item stranded until some
+    /// unrelated future edit happens to fire the debounce again.
+    func setActiveTodo(_ id: String?, for noteID: UUID) {
+        guard activeTodo[noteID] != id else { return }
+        activeTodo[noteID] = id
+        syncHook?.noteTextDidChange(noteID)
+    }
+
+    func activeTodo(for noteID: UUID) -> String? {
+        activeTodo[noteID]
     }
 
     /// Gives an id to checklist items written before Notion sync existed.

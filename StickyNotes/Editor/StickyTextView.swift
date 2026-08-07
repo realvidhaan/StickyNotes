@@ -20,7 +20,7 @@ final class StickyTextView: NSTextView {
     /// The background drawn behind an inline token (`@work:`, `^fri`, `/hard`). One per line
     /// the token wraps onto, which is why it's a list rather than a rect.
     struct Chip {
-        enum Role { case tag, due, effort(TodoEffort) }
+        enum Role { case tag, due, effort(TodoEffort), remind }
         let role: Role
         let rect: NSRect
         let overdue: Bool
@@ -42,7 +42,16 @@ final class StickyTextView: NSTextView {
 
     var reorderTask: Task<Void, Never>?
     private var isNormalizingTodoIDs = false
+    private var isCollapsingReminders = false
     private var focusObservers: [NSObjectProtocol] = []
+
+    /// The todo whose paragraph the caret is actually editing right now — nil whenever the
+    /// caret isn't genuinely active in a `.todo` line (unfocused, on the trailing empty
+    /// line, or the paragraph isn't a checklist item). Sync uses this to hold a task back
+    /// until the user has actually moved on from it, rather than pushing whatever is on the
+    /// line the instant typing pauses.
+    private(set) var activeTodoID: String?
+    var onActiveTodoChange: ((String?) -> Void)?
 
     deinit { focusObservers.forEach(NotificationCenter.default.removeObserver) }
 
@@ -132,16 +141,39 @@ final class StickyTextView: NSTextView {
                 chips += chipRects(.tag, local: tag, in: paragraph, overdue: false)
             }
             if let due = line.dueRange {
-                var dueChips = chipRects(.due, local: due, in: paragraph, overdue: line.isOverdue)
-                // The caret is always the token's first character, so only the first chip
-                // (the one before any wrap) carries the mark.
-                if !dueChips.isEmpty,
-                   let caret = rects(for: NSRange(
-                    location: paragraph.location + due.location, length: 1)).first {
-                    dueChips[0].glyphRect = NSRect(
-                        x: caret.midX - 5, y: caret.midY - 5, width: 10, height: 10)
+                // The caret is always the token's first character; the word (`fri`, in
+                // `^fri`) is everything after it. Positioned with a small gap before the
+                // word rather than centered on the caret's own cramped little rect — the
+                // same margin the reminder's alarm mark gets before its time.
+                let word = NSRange(location: due.location + 1, length: due.length - 1)
+                let wordChips = chipRects(.due, local: word, in: paragraph, overdue: line.isOverdue)
+                if let first = wordChips.first {
+                    let side: CGFloat = 10
+                    let gap: CGFloat = 3
+                    let glyphRect = NSRect(
+                        x: first.rect.minX - gap - side, y: first.rect.midY - side / 2,
+                        width: side, height: side)
+                    let combined = Chip(
+                        role: .due, rect: glyphRect.union(first.rect),
+                        overdue: line.isOverdue, glyphRect: glyphRect)
+                    chips += [combined] + wordChips.dropFirst()
                 }
-                chips += dueChips
+            }
+            // Only ever drawn once `remind:` has collapsed into its one-character marker —
+            // a live, still-being-typed `remind:` is left as plain text so there's
+            // something to actually read while editing it. This is why the chip can be
+            // exactly as simple as a due date's own: one hidden character, one glyph.
+            if let value = line.remindValueRange, let trigger = line.remindTriggerRange,
+               line.remindLabelRange == nil {
+                let full = NSRange(location: trigger.location, length: NSMaxRange(value) - trigger.location)
+                var remindChips = chipRects(.remind, local: full, in: paragraph, overdue: line.isOverdue)
+                if !remindChips.isEmpty,
+                   let markerRect = rects(for: NSRange(
+                    location: paragraph.location + trigger.location, length: 1)).first {
+                    remindChips[0].glyphRect = NSRect(
+                        x: markerRect.midX - 5, y: markerRect.midY - 5, width: 10, height: 10)
+                }
+                chips += remindChips
             }
             if let effortRange = line.effortRange, let effort = line.effort {
                 chips += chipRects(.effort(effort), local: effortRange, in: paragraph, overdue: false)
@@ -213,6 +245,7 @@ final class StickyTextView: NSTextView {
             case .tag: style = TodoChrome.tag(on: paper)
             case .due: style = TodoChrome.due(on: paper, overdue: chip.overdue)
             case .effort(let effort): style = TodoChrome.effort(effort, on: paper)
+            case .remind: style = TodoChrome.due(on: paper, overdue: chip.overdue)
             }
 
             let rect = chip.rect.insetBy(dx: -3, dy: -0.5)
@@ -221,11 +254,15 @@ final class StickyTextView: NSTextView {
                          xRadius: TodoChrome.chipRadius,
                          yRadius: TodoChrome.chipRadius).fill()
 
-            if let glyphRect = chip.glyphRect, let glyph = TodoChrome.calendarGlyph(tinted: style.text) {
-                // This view is flipped; `respectFlipped` is what keeps the icon upright.
-                glyph.draw(in: glyphRect, from: .zero, operation: .sourceOver,
-                           fraction: 1, respectFlipped: true, hints: nil)
+            guard let glyphRect = chip.glyphRect else { continue }
+            let glyph: NSImage?
+            switch chip.role {
+            case .remind: glyph = TodoChrome.alarmGlyph(tinted: style.text)
+            default: glyph = TodoChrome.calendarGlyph(tinted: style.text)
             }
+            // This view is flipped; `respectFlipped` is what keeps the icon upright.
+            glyph?.draw(in: glyphRect, from: .zero, operation: .sourceOver,
+                        fraction: 1, respectFlipped: true, hints: nil)
         }
     }
 
@@ -396,28 +433,28 @@ final class StickyTextView: NSTextView {
     /// never has to be stripped back out when the token is edited away.
     func refreshTokenRendering() {
         guard let layoutManager = textLayoutManager, let storage = textStorage else { return }
+        if storage.length > 0 { collapseCommittedReminders() }
         layoutManager.setRenderingAttributes([:], for: layoutManager.documentRange)
-        guard storage.length > 0, hiddenRunRange == nil else { return }
+        guard storage.length > 0 else {
+            setActiveTodoID(nil)
+            return
+        }
 
         let ns = storage.string as NSString
         // The paragraph the caret is in keeps its markers visible, so they stay findable
         // and deletable. Everywhere else they've said what they had to say — including the
         // caret's own line once the editor loses focus, or a note you merely clicked
         // through would keep showing them from across the desktop.
-        // Being the window's first responder isn't enough: that stays true after the window
-        // resigns key, so a note left focused would keep showing its markers while you work
-        // somewhere else entirely.
-        let hasFocus = window?.isKeyWindow == true && window?.firstResponder === self
-        let caret = selectedRange().location
-        let onEmptyTrailingLine = caret >= storage.length
-            && ns.character(at: storage.length - 1) == 10
-        let editing = (hasFocus && !onEmptyTrailingLine)
-            ? ns.paragraphRange(
-                for: NSRange(location: min(caret, storage.length - 1), length: 0))
-            // The caret sits on the empty paragraph after a trailing newline, which has no
-            // characters of its own — clamping would probe the line above and light its
-            // markers back up, so nothing is active instead.
-            : NSRange(location: NSNotFound, length: 0)
+        let editing = editingParagraphRange(in: storage) ?? NSRange(location: NSNotFound, length: 0)
+
+        setActiveTodoID(
+            editing.location != NSNotFound && storage.kind(at: editing.location) == .todo
+                ? storage.todoID(at: editing.location) : nil)
+
+        // A reorder animation hides the real text underneath its flying snapshots; marker
+        // rendering has nothing to draw against until it resolves, but the active-todo
+        // tracking above still has to run so leaving the line isn't missed mid-animation.
+        guard hiddenRunRange == nil else { return }
 
         for paragraph in storage.paragraphRanges(
             intersecting: NSRange(location: 0, length: storage.length)
@@ -440,6 +477,14 @@ final class StickyTextView: NSTextView {
                      local: NSRange(location: range.location + 1, length: range.length - 1),
                      in: paragraph)
             }
+            // A live `remind:` is left fully visible as plain text — there's nothing to
+            // tint until the editor collapses it, at which point `remindLabelRange` goes
+            // nil and this exactly mirrors a due date's own caret-hiding.
+            if let value = line.remindValueRange, let trigger = line.remindTriggerRange,
+               line.remindLabelRange == nil {
+                tint(.clear, local: NSRange(location: trigger.location, length: 1), in: paragraph)
+                tint(TodoChrome.due(on: paper, overdue: line.isOverdue).text, local: value, in: paragraph)
+            }
             if let range = line.priorityRange, let priority = line.priority {
                 if isEditing {
                     tint(TodoChrome.priority(priority, on: paper), local: range, in: paragraph)
@@ -457,6 +502,115 @@ final class StickyTextView: NSTextView {
                 }
             }
         }
+    }
+
+    /// The checklist paragraph actually being edited right now, or `nil` when nothing in
+    /// this note qualifies — unfocused, or the caret parked on the trailing empty line.
+    /// Shared by rendering and by `collapseCommittedReminders`, so both agree on exactly
+    /// which paragraph still counts as "being typed".
+    private func editingParagraphRange(in storage: NSTextStorage) -> NSRange? {
+        guard storage.length > 0 else { return nil }
+        let ns = storage.string as NSString
+        // Being the window's first responder isn't enough: that stays true after the window
+        // resigns key, so a note left focused would keep showing its markers while you work
+        // somewhere else entirely.
+        guard window?.isKeyWindow == true, window?.firstResponder === self else { return nil }
+        let caret = selectedRange().location
+        let onEmptyTrailingLine = caret >= storage.length && ns.character(at: storage.length - 1) == 10
+        // The caret sits on the empty paragraph after a trailing newline, which has no
+        // characters of its own — clamping would probe the line above and light its
+        // markers back up, so nothing is active instead.
+        guard !onEmptyTrailingLine else { return nil }
+        return ns.paragraphRange(for: NSRange(location: min(caret, storage.length - 1), length: 0))
+    }
+
+    /// Turns a finished `remind: <time>` into its permanent, compact form the moment you
+    /// move on from the line that spelled it out — replacing the trigger character and the
+    /// literal keyword with `TodoSyntax.remindMarker`, which every future parse, Notion
+    /// push, and reminder schedule keeps reading exactly the same way.
+    ///
+    /// This has to be a real edit rather than a rendering trick: hiding seven-odd characters
+    /// of "remind:" still leaves them occupying their own width on the line (this never
+    /// rewrites what was typed elsewhere, but a hidden multi-character word is not the same
+    /// as a hidden single caret), and no amount of clever colouring closes a gap that wide.
+    /// Collapsing down to one marker character is what lets the alarm mark hide exactly the
+    /// way a due date's own caret already does — one character, no leftover space.
+    @discardableResult
+    func collapseCommittedReminders() -> Bool {
+        // A reorder animation is showing snapshots of the old text in place of the real
+        // thing — mutating storage underneath it would desync what's on screen from what's
+        // actually there until the animation resolves.
+        guard let storage = textStorage, storage.length > 0,
+              !isCollapsingReminders, hiddenRunRange == nil
+        else { return false }
+        let editing = editingParagraphRange(in: storage)
+        let ns = storage.string as NSString
+        var fixes: [(range: NSRange, replacement: String)] = []
+
+        for paragraph in storage.paragraphRanges(intersecting: NSRange(location: 0, length: storage.length)) {
+            guard storage.kind(at: paragraph.location) == .todo, paragraph.length > 0 else { continue }
+            if let editing, NSEqualRanges(paragraph, editing) { continue }
+
+            let raw = ns.substring(with: paragraph).trimmingCharacters(in: .newlines)
+            let line = TodoSyntax.parse(raw)
+            // `remindLabelRange` is only ever non-nil for the live, still-spelled-out form —
+            // an already-collapsed line has nothing left to do here.
+            guard let label = line.remindLabelRange, let trigger = line.remindTriggerRange else { continue }
+            // Standalone (`^remind:`), the trigger is the caret itself, and it goes too —
+            // nothing else needs it. Combined (`^date remind:`), the trigger is the space
+            // separating the due date from `remind:`, and it has to survive untouched: a
+            // due date's own word-scan stops at the first space it finds, and collapsing
+            // that space away would leave the marker sitting directly against the date word
+            // with nothing between them — swallowed straight into the date as if it were
+            // one more character of it.
+            let local = line.dueRange != nil
+                ? label
+                : NSRange(location: trigger.location, length: NSMaxRange(label) - trigger.location)
+            fixes.append((
+                NSRange(location: paragraph.location + local.location, length: local.length),
+                TodoSyntax.remindMarker))
+
+            // A bare `8` means either eight in the morning or eight at night, and which one
+            // depends on when you're asking — so leaving it bare would let the *same* line
+            // resolve differently later. It genuinely does: a daily `remind: 8` settled as
+            // 8pm would re-read as 8am the moment the clock passed 8pm, silently moving the
+            // reminder twelve hours. Committing the line is the one moment there is a right
+            // answer, so it gets written down, in the text, where it is also finally visible.
+            guard line.remindHourIsAmbiguous, let value = line.remindValueRange,
+                  let resolved = TodoParser.remindAt(
+                      due: line.due, hour: line.remindHour, minute: line.remindMinute,
+                      ambiguousHour: true, explicitDay: line.dueRange != nil)
+            else { continue }
+            let parts = Calendar.current.dateComponents([.hour, .minute], from: resolved)
+            guard let hour = parts.hour, let minute = parts.minute else { continue }
+            fixes.append((
+                NSRange(location: paragraph.location + value.location, length: value.length),
+                TodoSyntax.normalizedTime(hour: hour, minute: minute)))
+        }
+        guard !fixes.isEmpty else { return false }
+
+        let covering = fixes.dropFirst().reduce(fixes[0].range) { NSUnionRange($0, $1.range) }
+        guard shouldChangeText(in: covering, replacementString: nil) else { return false }
+
+        isCollapsingReminders = true
+        storage.beginEditing()
+        // Furthest-back first, so replacing one fix never shifts the location of another
+        // that hasn't been applied yet.
+        for fix in fixes.sorted(by: { $0.range.location > $1.range.location }) {
+            let attributes = storage.attributes(at: fix.range.location, effectiveRange: nil)
+            let text = NSAttributedString(string: fix.replacement, attributes: attributes)
+            storage.replaceCharacters(in: fix.range, with: text)
+        }
+        storage.endEditing()
+        didChangeText()
+        isCollapsingReminders = false
+        return true
+    }
+
+    private func setActiveTodoID(_ id: String?) {
+        guard id != activeTodoID else { return }
+        activeTodoID = id
+        onActiveTodoChange?(id)
     }
 
     // Focus decides whether the caret's line shows its markers, so every way of gaining or
