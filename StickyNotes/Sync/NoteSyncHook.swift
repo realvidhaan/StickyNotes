@@ -11,3 +11,15 @@ protocol NoteSyncHook: AnyObject {
     func noteTextDidChange(_ id: UUID)
     func noteWasTrashed(_ id: UUID)
 }
+
+/// Fans `NoteStore`'s one hook slot out to several — Notion sync and the reminder scheduler
+/// both need every text change, and the store only ever holds a single `syncHook`.
+@MainActor
+final class NoteSyncHookGroup: NoteSyncHook {
+    private let hooks: [any NoteSyncHook]
+
+    init(_ hooks: [any NoteSyncHook]) { self.hooks = hooks }
+
+    func noteTextDidChange(_ id: UUID) { hooks.forEach { $0.noteTextDidChange(id) } }
+    func noteWasTrashed(_ id: UUID) { hooks.forEach { $0.noteWasTrashed(id) } }
+}

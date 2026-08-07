@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UserNotifications
 
 @main
 struct StickyNotesApp: App {
@@ -62,6 +63,34 @@ struct StickyNotesApp: App {
                 }
             }
 
+            // Always shown, even at zero — unlike "Due & Overdue" above, whose absence just
+            // means a clear day. A reminder you typed and don't see listed here is the one
+            // thing this menu exists to tell you, and an item that hides itself when the
+            // count is zero can't say it.
+            if let reminders = delegate.reminders {
+                Divider()
+                Menu("Reminders (\(reminders.upcoming.count))") {
+                    // Only when the answer was actually "no". `.notDetermined` just means the
+                    // prompt hasn't come back yet, and warning about that would be wrong for
+                    // the first few seconds of every first launch.
+                    if reminders.authorization == .denied {
+                        Button("Notifications are turned off — Open Settings…") {
+                            reminders.openNotificationSettings()
+                        }
+                        Divider()
+                    }
+                    ForEach(reminders.upcoming) { item in
+                        Button {
+                            delegate.controller?.reveal(item.noteID)
+                        } label: {
+                            Text("\(item.title)  ·  \(Self.reminderLabel(item))")
+                        }
+                    }
+                    if !reminders.upcoming.isEmpty { Divider() }
+                    Button("Send Test Notification") { reminders.sendTestNotification() }
+                }
+            }
+
             Divider()
 
             Button("Show All Notes") { delegate.controller?.showAll() }
@@ -74,6 +103,7 @@ struct StickyNotesApp: App {
             Button("Quit Sticky Notes") {
                 delegate.store?.flushAll()
                 delegate.notionSync?.flushPending()
+                delegate.reminders?.flushPending()
                 NSApp.terminate(nil)
             }
             .keyboardShortcut("q")
@@ -98,6 +128,30 @@ struct StickyNotesApp: App {
     private static func dueLabel(_ date: Date) -> String {
         Calendar.current.isDateInToday(date) ? "today" : dayFormatter.string(from: date)
     }
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.setLocalizedDateFormatFromTemplate("jmm")
+        return f
+    }()
+
+    /// Spells out the time the system will actually fire, which is the point of showing this
+    /// at all: `remind: 8` typed in the evening reading back as "tomorrow 8:00 AM" is how you
+    /// find out the reminder was understood, instead of waiting for silence and guessing.
+    private static func reminderLabel(_ item: ArmedReminder) -> String {
+        guard let fireAt = item.fireAt else { return "not scheduled" }
+        let calendar = Calendar.current
+        let day: String
+        if calendar.isDateInToday(fireAt) {
+            day = "today"
+        } else if calendar.isDateInTomorrow(fireAt) {
+            day = "tomorrow"
+        } else {
+            day = dayFormatter.string(from: fireAt)
+        }
+        let time = timeFormatter.string(from: fireAt)
+        return item.repeatsDaily ? "\(day) \(time), daily" : "\(day) \(time)"
+    }
 }
 
 @MainActor
@@ -109,6 +163,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private(set) var store: NoteStore?
     private(set) var controller: NoteWindowManager?
     private(set) var notionSync: NotionSyncCoordinator?
+    private(set) var reminders: ReminderScheduler?
+    /// Kept alive here — `store.syncHook` only holds it weakly.
+    private var syncHookGroup: NoteSyncHookGroup?
+    /// Likewise: `UNUserNotificationCenter.delegate` is a weak reference.
+    private let notificationDelegate = NotificationDelegate()
+
+    /// The notification delegate has to be in place before launching finishes, or a
+    /// notification that was clicked to *start* the app is delivered before anything is
+    /// listening and is silently lost.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UNUserNotificationCenter.current().delegate = notificationDelegate
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
@@ -120,11 +186,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.controller = controller
 
         let notionSync = NotionSyncCoordinator(store: store)
-        store.syncHook = notionSync
+        let reminders = ReminderScheduler(store: store)
+        let hookGroup = NoteSyncHookGroup([notionSync, reminders])
+        store.syncHook = hookGroup
         self.notionSync = notionSync
+        self.reminders = reminders
+        self.syncHookGroup = hookGroup
+        notificationDelegate.onOpenNote = { [weak controller] id in controller?.reveal(id) }
         // Reconciles anything a quit cut short mid-debounce. Diff-based, so a desktop
         // that's already in sync costs exactly zero API calls.
         notionSync.syncEverything()
+        // The same idea for reminders, and the thing the old scheduler had no equivalent of:
+        // without it a `remind:` typed in an earlier session was never armed again, so
+        // reminders only existed for notes you happened to edit today.
+        Task { await reminders.start() }
 
         store.sweepTrash()
 
@@ -180,6 +255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         store?.flushAll()
         notionSync?.flushPending()
+        reminders?.flushPending()
     }
 
     /// An accessory app has no Dock icon to click, so there is nothing to "reopen".
