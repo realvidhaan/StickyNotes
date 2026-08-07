@@ -57,14 +57,27 @@ echo "==> Installing to $APP"
 # failing partway through must never leave the previously-working install removed with
 # nothing (or something unverified) in its place.
 STAGED="$APP.new"
-rm -rf "$STAGED"
+BACKUP="$APP.previous"
+rm -rf "$STAGED" "$BACKUP"
 cp -R "$BUILT" "$STAGED"
 
 echo "==> Verifying signature"
 codesign --verify --deep --strict "$STAGED"
 
-rm -rf "$APP"
-mv "$STAGED" "$APP"
+# The previous app moves aside rather than being deleted outright, so a `mv` that fails
+# midway (a full disk, a permissions problem) leaves something restorable in $BACKUP
+# instead of an empty /Applications/StickyNotes.app.
+if [ -d "$APP" ]; then
+    mv "$APP" "$BACKUP"
+fi
+if ! mv "$STAGED" "$APP"; then
+    echo "Install failed; restoring previous app" >&2
+    if [ -d "$BACKUP" ]; then
+        mv "$BACKUP" "$APP"
+    fi
+    exit 1
+fi
+rm -rf "$BACKUP"
 
 # Xcode's own copy is a second record for the same bundle id — a real source of "I granted
 # the permission but the app still can't notify".
