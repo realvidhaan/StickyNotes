@@ -34,6 +34,13 @@ xcodebuild \
     -derivedDataPath "$DERIVED" \
     build \
     | grep -E "error:|warning:|BUILD" || true
+# `grep` finding nothing to highlight is not a build failure — xcodebuild's own exit
+# status, captured via PIPESTATUS before the grep pipeline can overwrite it, is what
+# actually decides whether to stop here.
+if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+    echo "Build failed" >&2
+    exit 1
+fi
 
 BUILT="$DERIVED/Build/Products/Release/StickyNotes.app"
 if [ ! -d "$BUILT" ]; then
@@ -44,6 +51,9 @@ fi
 echo "==> Installing to $APP"
 rm -rf "$APP"
 cp -R "$BUILT" "$APP"
+
+echo "==> Verifying signature"
+codesign --verify --deep --strict "$APP"
 
 # Xcode's own copy is a second record for the same bundle id — a real source of "I granted
 # the permission but the app still can't notify".
@@ -68,10 +78,12 @@ echo "==> Pruning stale registrations"
             echo "    dropping $stale"
             "$LSREGISTER" -u "$stale" 2>/dev/null || true
         fi
-    done
-# The loop's exit status is the last test it ran, which is a perfectly ordinary "this one was
-# fine" — not something `set -e` should treat as a failure.
-true
+    done || true
+# On a first install nothing is registered yet, so the first `grep` above finds no match
+# and exits 1 — with `pipefail`, that failure belongs to the whole pipeline, including
+# `done`, and `set -e` would stop the script right there without it. A `true` on its own
+# line afterward is too late to matter: `set -e` already acted on the failing pipeline
+# before reaching it.
 
 echo "==> Registering with LaunchServices"
 "$LSREGISTER" -f "$APP"
