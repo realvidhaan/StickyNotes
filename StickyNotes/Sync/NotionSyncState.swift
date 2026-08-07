@@ -15,6 +15,7 @@ struct NotionSyncState: Codable {
         var checked: Bool
         var category: String
         var dueDay: String?
+        var remindAt: Date?
         var priority: Int?
         var effort: String?
         var pushedAt: Date
@@ -25,6 +26,7 @@ struct NotionSyncState: Codable {
                 && checked == todo.checked
                 && category == todo.category
                 && dueDay == todo.dueDay
+                && remindAt == todo.remindAt
                 && priority == todo.priority?.rawValue
                 && effort == todo.effort?.rawValue
         }
@@ -36,6 +38,7 @@ struct NotionSyncState: Codable {
             self.checked = todo.checked
             self.category = todo.category
             self.dueDay = todo.dueDay
+            self.remindAt = todo.remindAt
             self.priority = todo.priority?.rawValue
             self.effort = todo.effort?.rawValue
             self.pushedAt = pushedAt

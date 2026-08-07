@@ -226,7 +226,7 @@ enum NotionAPIClient {
                 ?? ["select": NSNull()]
         }
         if let due = schema.dueProperty {
-            properties[due] = todo.dueDay
+            properties[due] = todo.notionDueValue
                 .map { ["date": ["start": $0]] as [String: Any] }
                 ?? ["date": NSNull()]
         }
